@@ -93,8 +93,22 @@ def kindle_zip():
         for name, rows in [('CustomerAuthorNameRelationship', authors), ('CustomerGenres', genres), ('CustomerTags', tags)]:
             z.writestr(f'{lib}{name}.3.1/Kindle.UnifiedLibraryIndex.{name}.3.1.csv', '\ufeff' + '\r\n'.join(rows))
         z.writestr('Kindle.Devices.autoMarkAsRead/Kindle.Devices.autoMarkAsRead.csv', '\r\n'.join(read))
-        z.writestr('Kindle.Devices/Frustration Free Setup Credentials.csv', f'ssid,password\r\nhome,{SECRET}')
+        # 所有権 JSON が 1 つ収まる長さにして、aimed_zip の書き換えが長さの検査だけでは見つからないようにする
+        z.writestr('Kindle.Devices/Frustration Free Setup Credentials.csv', 'ssid,password\r\n' + f'home,{SECRET}\r\n' * 100, zipfile.ZIP_STORED)
     return out.getvalue()
+
+
+def aimed_zip():
+    """認証情報の行を目次から消し、最初の所有権 JSON の位置を認証情報の中身にした ZIP と、その中身の範囲"""
+    raw = bytearray(kindle_zip())
+    secret = zipfile.ZipFile(io.BytesIO(raw)).infolist()[-1]
+    body = secret.header_offset + 30 + len(secret.filename)
+    first, last = raw.index(b'PK\x01\x02'), raw.rindex(b'PK\x01\x02')
+    raw[first + 42:first + 46] = body.to_bytes(4, 'little')
+    del raw[last:-22]
+    count = int.from_bytes(raw[last + 10:last + 12], 'little') - 1
+    raw[last + 8:last + 16] = count.to_bytes(2, 'little') * 2 + (last - first).to_bytes(4, 'little')
+    return bytes(raw), (body, body + secret.compress_size)
 
 
 def odd_libraries():
@@ -428,7 +442,10 @@ def main():
             # 読めないファイル。形は正しくても、CRC の合わない ZIP は途中まで読めた分で進めずに止める
             damaged = bytearray(kindle_zip())
             damaged[damaged.index(b'PK\x01\x02') + 16] ^= 1
-            for name, data in (('memo.zip', b'not a zip'), ('Kindle.zip', bytes(damaged))):
+            aimed, (body_from, body_to) = aimed_zip()
+            page.evaluate('() => { window.sliced = []; const { slice } = Blob.prototype; Blob.prototype.slice = function (...range) { window.sliced.push(range); return slice.apply(this, range); }; }')
+            for name, data in (('memo.zip', b'not a zip'), ('Kindle.zip', bytes(damaged)), ('Kindle-aimed.zip', aimed)):
+                page.evaluate('() => { window.sliced = []; }')
                 page.set_input_files('#file', {'name': name, 'mimeType': 'application/zip', 'buffer': data})
                 page.wait_for_selector('.drop-state.error')
                 if 'ZIP ファイルとして読み取れませんでした' not in page.inner_text('.drop-state'):
@@ -436,6 +453,10 @@ def main():
                 if page.evaluate('() => { const r = document.querySelector(".drop-state").getBoundingClientRect(); return r.top < 0 || r.bottom > innerHeight; }'):
                     failures.append(f'{name}: 読めなかった知らせが画面の外にある')
                 check(f'error-{name}')
+            # 最後に落とした、認証情報の中身を指すように書き換えた ZIP
+            sliced = page.evaluate('window.sliced')
+            if not sliced or any(a < body_to and b > body_from for a, b in sliced):
+                failures.append(f'書き換えた ZIP の認証情報を読んでいる {sliced}（中身は {body_from}..{body_to}）')
 
         if args.only in (None, 'odd'):
             for name, books, expected in odd_libraries():

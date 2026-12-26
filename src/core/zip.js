@@ -36,7 +36,7 @@ function crc32(buffer) {
 
 /**
  * 末尾の 22 バイトに終端の印が無ければ、コメントのぶんだけさかのぼって探す。
- * 終端の手前には必ず 46 バイトを超える目次があるので、46 バイトずつなら、行き過ぎてもファイルの中身には触れない
+ * 目次は 1 件でも 46 バイトを超えるので、46 バイトずつなら、行き過ぎてもファイルの中身には触れない
  */
 async function findEnd(blob) {
   const first = Math.max(0, blob.size - END_SIZE - MAX_COMMENT);
@@ -57,7 +57,8 @@ async function findEnd(blob) {
 
 async function findDirectory(blob) {
   let { start, count, size, offset } = await findEnd(blob);
-  if (start >= 20 && (await read(blob, start - 20, 4)).getUint32(0, true) === 0x07064b50) {
+  // ZIP64 の印は、終端からあると分かるときだけ探す。目次を消された ZIP では、そこは最後のファイルの中身になる
+  if (start >= 20 && ([size, offset].includes(FULL) || start - offset - size === END64_SIZE) && (await read(blob, start - 20, 4)).getUint32(0, true) === 0x07064b50) {
     // ZIP64 の終端は、書いてある位置を信じずに、必ずあるはずの直前から読む
     start -= END64_SIZE;
     const end = await read(blob, start, 56);
@@ -88,32 +89,66 @@ function readZip64(view, at, end, entry) {
   }
 }
 
-/** 中身の始まる位置を求める。目次が壊れたり書き換えられたりしていたら、手前の見出しと合わないので止まる */
-async function locate(blob, { path, crc, packed, size, offset, limit }) {
-  const header = await read(blob, offset, 30);
-  check(header.getUint32(0, true) === 0x04034b50 && header.getUint16(26, true) === path.length);
-  const name = await read(blob, offset + 30, path.length);
-  check(path.every((byte, i) => byte === name.getUint8(i)));
-  const extra = header.getUint16(28, true);
-  const start = offset + 30 + path.length + extra;
-  check(start + packed <= limit);
-  // 書きながら作った ZIP（フラグ 8）の見出しには、CRC と長さが入っていない
-  if (!(header.getUint16(6, true) & 8)) {
-    const local = { packed: header.getUint32(18, true), size: header.getUint32(22, true) };
-    // ZIP64 の印だけを見て通すと、目次の書き換えで次のファイルまで読まされる。欄の長さと比べる
-    if ([local.packed, local.size].includes(FULL)) readZip64(await read(blob, start - extra, extra), 0, extra, local);
-    check(header.getUint32(14, true) === crc && local.packed === packed && local.size === size);
-  }
-  return start;
+/**
+ * 書きながら作った ZIP（フラグ 8）が中身の後ろに書く、CRC と長さの控え（データ記述子）を、目次と比べる。
+ * length は控えの長さで、頭の印の有無と、ZIP64 の形（長さが 8 バイトずつ）かどうかで 4 通りある。
+ * 目次が違っていると、控えのつもりで認証情報の中身を読むことになる。どの形でも控えの中にある最後の 12 バイトから確かめる
+ */
+async function checkTrailer(blob, end, length, { name, crc, packed, size }) {
+  check([12, 16, 20, 24].includes(length));
+  check(packed <= size * 2 + 40); // 圧縮して大きく膨らむことは無い。空のファイルなら、認証情報の見出しと名前（41 バイト以上）も入らない
+  const last = await read(blob, end - 12, 12);
+  if (length <= 16) return check(last.getUint32(0, true) === crc && last.getUint32(4, true) === packed && last.getUint32(8, true) === size);
+  check(last.getUint32(0, true) === Math.floor(packed / 2 ** 32) && u64(last, 4) === size);
+  if (isSecret(name)) return; // 控えの長さをごまかされていると、手前の 8 バイトは中身に当たる。どうせ開かないので、ここまでにする
+  const first = await read(blob, end - 20, 8);
+  check(first.getUint32(0, true) === crc && first.getUint32(4, true) === packed % 2 ** 32);
 }
 
-async function unpack(blob, start, { flags, method, crc, packed, size, limit }) {
+/**
+ * 見出し（ローカルヘッダー）を先頭から順にたどり、中身の始まる位置を start に入れる。中身は読まない。
+ * 目次の位置をそのまま信じて飛ぶと、書き換えられた ZIP では、飛んだ先が認証情報の中身のことがある。
+ * いまのファイルの終わりと、目次にある次の位置が合ったときだけ、次の見出しを読む
+ */
+async function walk(blob, entries, end) {
+  const sorted = [...entries].sort((a, b) => a.offset - b.offset);
+  let at = 0;
+  for (const [i, entry] of sorted.entries()) {
+    const next = sorted[i + 1]?.offset ?? end;
+    check(entry.offset === at);
+    const header = await read(blob, at, 30);
+    check(header.getUint32(0, true) === 0x04034b50 && header.getUint16(26, true) === entry.path.length);
+    const streamed = header.getUint16(6, true) & 8;
+    const extra = header.getUint16(28, true);
+    const local = { crc: header.getUint32(14, true), packed: header.getUint32(18, true), size: header.getUint32(22, true) };
+    const unknown = streamed && (!local.packed || [local.packed, local.size].includes(FULL)); // 見出しに長さが無い
+    entry.start = at + 30 + entry.path.length + extra;
+    const rest = next - entry.start - entry.packed;
+    if (unknown && !rest) await checkName(blob, entry); // 控えも無い。空のファイルならあり得るので、認証情報でないことを名前で確かめる
+    // 認証情報は、終わりを確かめられないか、目次とフラグが違えば断る。見出しだけの書き換えで、中身を控えや余白のつもりで読まされる
+    if (isSecret(entry.name)) check(streamed === (entry.flags & 8) && !(unknown && !rest));
+    if (streamed && rest) {
+      check(unknown || local.packed === entry.packed);
+      await checkTrailer(blob, next, rest, entry);
+    } else {
+      check(rest === 0);
+      if ([local.packed, local.size].includes(FULL)) readZip64(await read(blob, entry.start - extra, extra), 0, extra, local);
+      check(local.crc === entry.crc && local.packed === entry.packed && local.size === entry.size);
+    }
+    at = next;
+  }
+  check(at === end);
+}
+
+async function checkName(blob, { path, offset }) {
+  const name = await read(blob, offset + 30, path.length);
+  check(path.every((byte, i) => byte === name.getUint8(i)));
+}
+
+async function unpack(blob, { flags, method, crc, packed, size, start }) {
   if (flags & 1) throw new LoadError('パスワード付きの ZIP は読めません。Amazon から届いた Kindle.zip をそのまま入れてください。');
   if (method !== 0 && method !== 8) throw new LoadError('この ZIP の圧縮方式には対応していません。Amazon から届いた Kindle.zip をそのまま入れてください。');
-  if (!size && !crc && packed <= 2) { // 空のファイルに、圧縮後の 2 バイトだけを残す道具がある
-    check(limit - start <= packed + 24); // 後ろに続くのは、CRC と長さの控え（データ記述子）だけ。もっとあれば、目次が 0 に化けている
-    return new ArrayBuffer(0);
-  }
+  if (!size && !crc && packed <= 2) return new ArrayBuffer(0); // 空のファイルに、圧縮後の 2 バイトだけを残す道具がある
   const data = blob.slice(start, start + packed);
   const bytes = method === 0
     ? await data.arrayBuffer()
@@ -123,8 +158,7 @@ async function unpack(blob, start, { flags, method, crc, packed, size, limit }) 
   return bytes;
 }
 
-/** 認証情報を除いた目次 */
-function readDirectory({ count, view, offset }) {
+function readDirectory({ count, view }) {
   const entries = [];
   const utf8 = new TextDecoder();
   for (let at = 0; at < view.byteLength;) {
@@ -147,12 +181,7 @@ function readDirectory({ count, view, offset }) {
     at = extraEnd + view.getUint16(at + 32, true);
   }
   check(entries.length === count);
-  // どのファイルも、次のファイル（最後は目次）の手前で終わる。重なっていたら、別のファイルの中身を指すように書き換えられている
-  [...entries].sort((a, b) => a.offset - b.offset).forEach((entry, i, sorted) => {
-    entry.limit = sorted[i + 1]?.offset ?? offset;
-    check(entry.offset + 30 + entry.path.length + entry.packed <= entry.limit);
-  });
-  return entries.filter(({ name }) => !isSecret(name));
+  return entries;
 }
 
 export async function openZip(blob) {
@@ -163,11 +192,11 @@ export async function openZip(blob) {
   } catch {
     throw new LoadError(BROKEN); // 長さの値が壊れていると DataView が RangeError を投げる
   }
+  await walk(blob, entries, directory.offset);
   // 名前が 1 字壊れただけでも許可リストから外れ、本が黙って減る。使わないファイルの見出しとも、先に突き合わせる
-  const starts = [];
   for (let i = 0; i < entries.length; i += PARALLEL) {
-    starts.push(...await Promise.all(entries.slice(i, i + PARALLEL).map((entry) => locate(blob, entry))));
+    await Promise.all(entries.slice(i, i + PARALLEL).map((entry) => checkName(blob, entry)));
   }
-  return entries.map((entry, i) => ({ name: entry.name, bytes: () => unpack(blob, starts[i], entry) }))
-    .filter(({ name }) => !/[\\/]$/.test(name));
+  return entries.filter(({ name }) => !isSecret(name) && !/[\\/]$/.test(name))
+    .map((entry) => ({ name: entry.name, bytes: () => unpack(blob, entry) }));
 }

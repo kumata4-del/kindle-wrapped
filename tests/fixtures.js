@@ -11,8 +11,15 @@ function block(size, fields) {
 
 const FULL = 0xffffffff;
 
-/** files: [{name, data, store?, flags?}]。options: {comment, descriptor, zip64} */
-export function makeZip(files, { comment = '', descriptor = false, zip64 = false } = {}) {
+/** データ記述子。先頭の印を省いた形（12 と 20）と、長さを 8 バイトで書く ZIP64 の形（20 と 24）がある */
+function trailer(length, crc, packed, size) {
+  const wide = length > 16 ? 8 : 4;
+  const at = length % 8 ? 0 : 4;
+  return block(length, [...(at ? [[0, 4, 0x08074b50]] : []), [at, 4, crc], [at + 4, wide, packed], [at + 4 + wide, wide, size]]);
+}
+
+/** files: [{name, data, store?, flags?, descriptor?}]。options: {comment, descriptor, zip64}。descriptor はデータ記述子の長さで、0 なら付けない */
+export function makeZip(files, { comment = '', descriptor: trailing = 0, zip64 = false } = {}) {
   const parts = [];
   const directory = [];
   let offset = 0;
@@ -21,7 +28,7 @@ export function makeZip(files, { comment = '', descriptor = false, zip64 = false
     return chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   };
 
-  for (const { name, data, store = false, flags = 0, packed = store ? Buffer.from(data) : deflateRawSync(data) } of files) {
+  for (const { name, data, store = false, flags = 0, descriptor = trailing, packed = store ? Buffer.from(data) : deflateRawSync(data) } of files) {
     const raw = Buffer.from(data);
     const path = Buffer.from(name);
     const flag = 0x800 | flags | (descriptor ? 8 : 0);
@@ -32,11 +39,11 @@ export function makeZip(files, { comment = '', descriptor = false, zip64 = false
       ? block(28, [[0, 2, 1], [2, 2, 24], [4, 8, raw.length], [12, 8, packed.length], [20, 8, start]])
       : Buffer.alloc(0);
 
-    // データ記述子付きのときは、ローカルヘッダーの CRC とサイズが 0 になる
-    const known = descriptor ? [] : [[14, 4, crc], [18, 4, zip64 ? FULL : packed.length], [22, 4, zip64 ? FULL : raw.length]];
+    // データ記述子付きのときは、ローカルヘッダーの CRC とサイズが 0 になる（ZIP64 なら、サイズは上限値のまま）
+    const known = [[14, 4, descriptor ? 0 : crc], [18, 4, zip64 ? FULL : descriptor ? 0 : packed.length], [22, 4, zip64 ? FULL : descriptor ? 0 : raw.length]];
     const long = zip64 ? block(20, [[0, 2, 1], [2, 2, 16], [4, 8, raw.length], [12, 8, packed.length]]) : Buffer.alloc(0);
     offset += add(parts, block(30, [[0, 4, 0x04034b50], [4, 2, 20], [6, 2, flag], [8, 2, method], ...known, [26, 2, path.length], [28, 2, long.length]]), path, long, packed);
-    if (descriptor) offset += add(parts, block(16, [[0, 4, 0x08074b50], [4, 4, crc], [8, 4, packed.length], [12, 4, raw.length]]));
+    if (descriptor) offset += add(parts, trailer(descriptor, crc, packed.length, raw.length));
 
     directory.push(block(46, [
       [0, 4, 0x02014b50], [4, 2, 20], [6, 2, 20], [8, 2, flag], [10, 2, method], [16, 4, crc],

@@ -62,22 +62,27 @@ test('合成 Kindle.zip の全項目を読む', async () => {
   assert.deepEqual(progress.at(-1), [19, 19]);
 });
 
-/** ZIP を読ませ、結果と、secret の中身に重なった読み取りを返す */
+/** ZIP を読ませ、結果と、secret の中身を読んだ範囲を返す */
 async function watch(zip, secret) {
   const start = Buffer.from(await zip.arrayBuffer()).indexOf(secret);
   assert.ok(start > 0);
   const watched = spy(zip, 'Kindle.zip');
   const books = await loadFiles([watched]).catch((error) => error);
-  return { books, reads: watched.reads, leaks: watched.reads.filter(([a, b]) => a < start + secret.length && b > start) };
+  const leaks = watched.reads.map(([a, b]) => [Math.max(a, start), Math.min(b, start + secret.length)]).filter(([a, b]) => a < b);
+  return { books, reads: watched.reads, leaks };
 }
 
-for (const options of [{}, { zip64: true }, { descriptor: true }]) {
+for (const options of [{}, { zip64: true }, ...[12, 16, 20, 24].map((descriptor) => ({ descriptor })), { zip64: true, descriptor: 24 }]) {
   test(`許可していないファイルの中身は 1 バイトも読まない ${JSON.stringify(options)}`, async () => {
-    const files = kindleFiles();
-    const { books, reads, leaks } = await watch(makeZip(files, options), files.find((f) => f.name === CREDENTIALS).data);
-    assert.equal(books.length, 10);
-    assert.ok(reads.length > 20);
-    assert.deepEqual(leaks, []);
+    const files = kindleFiles().map((f) => ({ ...f, store: true }));
+    const others = files.filter((f) => !isKindleFile(f.name));
+    assert.equal(others.length, 3);
+    for (const { data } of others) {
+      const { books, reads, leaks } = await watch(makeZip(files, options), Buffer.from(data));
+      assert.equal(books.length, 10);
+      assert.ok(reads.length > 20);
+      assert.deepEqual(leaks, []);
+    }
   });
 }
 
@@ -100,34 +105,138 @@ test('ZIP のコメントが何バイトでも、最後に入った認証情報�
 /** 目次（中央ディレクトリ）の、name の行の位置 */
 const recordOf = (raw, name) => raw.lastIndexOf(name) - 46;
 const endOf = (raw) => raw.length - 22;
+const disguise = 'Digital.Content.Ownership.99.json'.padStart(CREDENTIALS.length, 'x/'); // 長さが認証情報と同じ、許可リストにある名前
+const directoryOf = (raw) => raw.indexOf('PK\x01\x02');
 /** 所有権 JSON の検査値・長さ・位置を、認証情報のものに差し替える */
 function redirect(raw) {
   const [from, to] = [recordOf(raw, CREDENTIALS), recordOf(raw, one.name)];
   raw.copy(raw, to + 16, from + 16, from + 28);
   raw.copy(raw, to + 42, from + 42, from + 46);
 }
-/** 認証情報を目次の直前の空のファイルに見せかけ、その手前までを所有権 JSON にする。書き換えるのは目次だけ */
-function swallow(raw, zip64) {
-  const to = recordOf(raw, one.name) - 30 - CREDENTIALS.length;
-  for (const [name, size, offset] of [[one.name, to - raw.indexOf(one.data), 0], [CREDENTIALS, 0, to]]) {
-    if (zip64) [size, size, offset].forEach((value, i) => raw.writeBigUInt64LE(BigInt(value), raw.lastIndexOf(name) + name.length + 4 + i * 8));
-    else [[20, size], [24, size], [42, offset]].forEach(([field, value]) => raw.writeUInt32LE(value, recordOf(raw, name) + field));
+/** 目次の、name の行の長さと位置を書き換える */
+function rewrite(raw, name, fields) {
+  const at = recordOf(raw, name);
+  const zip64 = raw.readUInt32LE(at + 20) === 0xffffffff;
+  for (const [key, value] of Object.entries(fields)) {
+    if (key === 'crc') raw.writeUInt32LE(value, at + 16);
+    else if (zip64) raw.writeBigUInt64LE(BigInt(value), at + 46 + name.length + { size: 4, packed: 12, offset: 20 }[key]);
+    else raw.writeUInt32LE(value, at + { size: 24, packed: 20, offset: 42 }[key]);
   }
+}
+/** 認証情報の行を目次から消し、終端の件数と目次の長さを合わせた ZIP を返す */
+function forget(raw, name = CREDENTIALS) {
+  const from = recordOf(raw, name);
+  const length = 46 + raw.readUInt16LE(from + 28) + raw.readUInt16LE(from + 30);
+  const out = Buffer.concat([raw.subarray(0, from), raw.subarray(from + length)]);
+  const end = endOf(out);
+  if (out.readUInt32LE(end + 16) === 0xffffffff) {
+    for (const [at, less] of [[24, 1], [32, 1], [40, length]]) out.writeBigUInt64LE(out.readBigUInt64LE(end - 76 + at) - BigInt(less), end - 76 + at);
+  } else {
+    for (const at of [8, 10]) out.writeUInt16LE(out.readUInt16LE(end + at) - 1, end + at);
+    out.writeUInt32LE(out.readUInt32LE(end + 12) - length, end + 12);
+  }
+  return out;
+}
+/** 認証情報を目次の直前の空のファイルに見せかけ、その手前までを所有権 JSON にする。書き換えるのは目次だけ */
+function swallow(raw) {
+  const to = directoryOf(raw) - 30 - CREDENTIALS.length;
+  const size = to - raw.indexOf(one.data);
+  rewrite(raw, one.name, { size, packed: size });
+  rewrite(raw, CREDENTIALS, { size: 0, packed: 0, offset: to });
+}
+/** 認証情報の行を目次から消し、所有権 JSON を目次の手前（gap バイトは記述子のぶん）まで広げる */
+function engulf(raw, gap = 0) {
+  rewrite(raw, one.name, { packed: directoryOf(raw) - gap - raw.indexOf(one.data) });
+  return forget(raw);
+}
+/** そのうえ、認証情報の控え（データ記述子）が所有権 JSON の控えに見えるよう、目次の CRC と元の長さも合わせる */
+function engulfAs(raw, gap, fields) {
+  rewrite(raw, one.name, { crc: raw.readUInt32LE(recordOf(raw, CREDENTIALS) + 16), size: secret.data.length, ...fields });
+  return engulf(raw, gap);
+}
+/** 認証情報の見出しだけを書き換える。extra は余白の長さの増減 */
+function relabel(raw, { packed, size, extra }) {
+  const at = raw.indexOf(CREDENTIALS) - 30;
+  raw.writeUInt16LE(raw.readUInt16LE(at + 6) | 8, at + 6);
+  raw.writeUInt32LE(packed, at + 18);
+  if (size) raw.writeUInt32LE(size, at + 22);
+  raw.writeUInt16LE(raw.readUInt16LE(at + 28) + extra, at + 28);
+}
+/** 目次の終わりを ZIP64 の終端に見せかけ、目次の位置を認証情報の中身にする */
+function fakeEnd64(raw) {
+  const [at, body] = [endOf(raw) - 76, raw.indexOf(secret.data)];
+  raw.fill(0, at, endOf(raw));
+  raw.writeUInt32LE(0x06064b50, at);
+  for (const [field, value] of [[32, 1], [40, at - body], [48, body]]) raw.writeBigUInt64LE(BigInt(value), at + field);
+  raw.writeUInt32LE(0x07064b50, at + 56);
+}
+/** 認証情報の行を目次から消し、所有権 JSON の位置を認証情報の中身の先頭にする */
+function aim(raw) {
+  rewrite(raw, one.name, { offset: raw.indexOf(secret.data) });
+  return forget(raw);
 }
 
 for (const [name, change, options, harmless] of [
   ['所有権 JSON の行を、認証情報の行とそっくりにする', redirect],
-  ['そのうえ、認証情報の行を目次から消す', (raw) => {
-    redirect(raw);
-    const from = recordOf(raw, CREDENTIALS);
-    raw.writeUInt32LE(from - raw.readUInt32LE(endOf(raw) + 16), endOf(raw) + 12);
-    return Buffer.concat([raw.subarray(0, from), raw.subarray(endOf(raw))]);
+  ['そのうえ、認証情報の行を目次から消す', (raw) => { redirect(raw); return forget(raw); }],
+  ['認証情報の行を消し、所有権 JSON の位置を認証情報の中身の先頭にする', aim],
+  ['同じ書き換え（ZIP64）', aim, { zip64: true }],
+  ['同じ書き換え（データ記述子付き）', aim, { descriptor: 16 }],
+  ['同じ書き換え（ZIP64 のデータ記述子付き）', aim, { zip64: true, descriptor: 24 }],
+  ['認証情報の行を消し、所有権 JSON を目次の手前まで広げる', (raw) => engulf(raw)],
+  ['同じ書き換え（ZIP64）', (raw) => engulf(raw), { zip64: true }],
+  ['同じ書き換え（データ記述子付き）', (raw) => engulf(raw, 16), { descriptor: 16 }],
+  ['同じ書き換え（ZIP64 のデータ記述子付き）', (raw) => engulf(raw, 24), { zip64: true, descriptor: 24 }],
+  ['そのうえ、目次の CRC と元の長さを認証情報に合わせる（データ記述子付き）', (raw) => engulfAs(raw, 16), { descriptor: 16 }],
+  ['同じ書き換え（印の無いデータ記述子付き）', (raw) => engulfAs(raw, 12), { descriptor: 12 }],
+  ['同じ書き換え（ZIP64 の、印の無いデータ記述子付き）', (raw) => engulfAs(raw, 20), { zip64: true, descriptor: 20 }],
+  ['同じ書き換え（ZIP64 のデータ記述子付き）', (raw) => engulfAs(raw, 24), { zip64: true, descriptor: 24 }],
+  ['同じ書き換えで、短いデータ記述子を ZIP64 の形に見せる', (raw) => engulfAs(raw, 20, { size: secret.data.length * (2 ** 32 + 1) }), { zip64: true, descriptor: 16 }],
+  ['同じ書き換えで、ZIP64 のデータ記述子を短い形に見せる', (raw) => {
+    // 認証情報の元の長さが、広げた長さとたまたま同じだったとき
+    raw.writeBigUInt64LE(BigInt(directoryOf(raw) - 12 - raw.indexOf(one.data)), directoryOf(raw) - 8);
+    return engulfAs(raw, 12, { crc: 0, size: 0 });
+  }, { descriptor: 24 }],
+  ['フラグ 8 が無い ZIP で、認証情報の終わりをデータ記述子に見せる', (raw) => engulf(raw, 16), { zip64: true }],
+  ['フラグ 8 があり、見出しに長さもある ZIP で、認証情報の終わりをデータ記述子に見せる', (raw) => engulf(raw, 16), { files: [{ ...one, store: true, flags: 8 }, { ...secret, flags: 8 }] }],
+  ['認証情報だけの ZIP で、位置を中身の先頭にする', (raw) => rewrite(raw, CREDENTIALS, { offset: raw.indexOf(secret.data) }), { files: [secret] }],
+  ['目次の終わりを ZIP64 の終端に見せかけ、目次の位置を認証情報の中身にする', fakeEnd64],
+  ['目次を空にする', (raw) => {
+    raw.fill(0, endOf(raw) + 8, endOf(raw) + 16);
+    return Buffer.concat([raw.subarray(0, directoryOf(raw)), raw.subarray(endOf(raw))]);
   }],
+  ['目次を消し、終端はそのままにする', (raw) => Buffer.concat([raw.subarray(0, directoryOf(raw)), raw.subarray(endOf(raw))])],
+  ['目次を、ZIP64 の印だけに置き換える', (raw) => Buffer.concat([raw.subarray(0, directoryOf(raw)), Buffer.from('PK\x06\x07'), Buffer.alloc(16), raw.subarray(endOf(raw))])],
+  ['認証情報の見出しだけを、データ記述子が余白に入るように書き換える', (raw) => relabel(raw, { packed: 0xffffffff, extra: 16 }), { descriptor: 16 }],
+  ['同じ書き換えで、圧縮後の長さはあるように見せる', (raw) => relabel(raw, { packed: secret.data.length, size: 0xffffffff, extra: 16 }), { descriptor: 16 }],
+  ['認証情報の見出しだけを、中身の終わりがデータ記述子に見えるように書き換える', (raw) => relabel(raw, { packed: 0, extra: -16 }), { zip64: true }],
+  ['認証情報の見出しとデータ記述子だけを、長いデータ記述子に見えるように書き換える', (raw) => {
+    relabel(raw, { packed: 0xffffffff, extra: -4 });
+    const end = directoryOf(raw);
+    raw.writeUInt32LE(0, end - 12);
+    raw.writeBigUInt64LE(BigInt(secret.data.length), end - 8);
+  }, { zip64: true, descriptor: 16 }, true],
+  ['認証情報の名前を、目次だけ 4 字長くする', (raw) => {
+    const [at, end] = [recordOf(raw, CREDENTIALS), endOf(raw)];
+    raw.writeUInt16LE(CREDENTIALS.length + 4, at + 28);
+    raw.writeUInt32LE(raw.readUInt32LE(end + 12) + 4, end + 12);
+    return Buffer.concat([raw.subarray(0, at + 46), Buffer.from('xxxx'), raw.subarray(at + 46)]);
+  }, { descriptor: 16 }],
+  ['認証情報を、目次だけ空の所有権 JSON にして、次の位置を中身の先頭にする', (raw) => {
+    rewrite(raw, CREDENTIALS, { crc: 0, packed: 0, size: 0 });
+    rewrite(raw, 'Digital.Content.Ownership.2.json', { offset: raw.indexOf(secret.data) });
+    raw.write(disguise, raw.lastIndexOf(CREDENTIALS));
+  }, { descriptor: 16, files: [one, secret, owner(one.data, 2)] }],
+  ['認証情報の名前を、目次だけ所有権 JSON にする（ファイルが多いとき）', (raw) => { raw.write(disguise, raw.lastIndexOf(CREDENTIALS)); },
+    { files: [...Array.from({ length: 30 }, (_, i) => owner(one.data, i)), secret] }],
+  // 許可リストにも当てはまる名前でも、認証情報なら開かない
+  ['書き換えずに、認証情報をタグの CSV と同じ名前にする', () => {}, { files: [one, { ...secret, name: 'CustomerTags Credentials.csv' }] }, true],
+  ['認証情報の長さを 4 バイト縮め、データ記述子を ZIP64 の形に見せる', (raw) => rewrite(raw, CREDENTIALS, { packed: secret.data.length - 4 }), { descriptor: 16 }],
   ['所有権 JSON の位置を、認証情報の中身の途中にする', (raw) => { raw.writeUInt32LE(raw.indexOf(secret.data) + 100, recordOf(raw, one.name) + 42); }],
   ['所有権 JSON の長さを、認証情報に届くまで広げる', (raw) => { for (const at of [20, 24]) raw.writeUInt32LE(one.data.length + 9000, recordOf(raw, one.name) + at); }],
-  ['所有権 JSON を認証情報の終わりまで広げ、認証情報を空にする', (raw) => swallow(raw, false)],
-  ['そのうえ、解凍後の長さは元のままにする', (raw) => { swallow(raw, false); raw.writeUInt32LE(Buffer.byteLength(one.data), recordOf(raw, one.name) + 24); }],
-  ['所有権 JSON を認証情報の終わりまで広げ、認証情報を空にする（ZIP64）', (raw) => swallow(raw, true), { zip64: true }],
+  ['所有権 JSON を認証情報の終わりまで広げ、認証情報を空にする', swallow],
+  ['そのうえ、解凍後の長さは元のままにする', (raw) => { swallow(raw); rewrite(raw, one.name, { size: Buffer.byteLength(one.data) }); }],
+  ['所有権 JSON を認証情報の終わりまで広げ、認証情報を空にする（ZIP64）', swallow, { zip64: true }],
   ['所有権 JSON の見出しの余白を、認証情報に届くまで広げる', (raw) => { raw.writeUInt16LE(9000, 28); }],
   ['目次の位置を、認証情報の中身にする', (raw) => {
     raw.writeUInt32LE(secret.data.length, endOf(raw) + 12);
@@ -137,13 +246,57 @@ for (const [name, change, options, harmless] of [
   ['ZIP64 の終端の位置を、認証情報の中身にする', (raw) => { raw.writeBigUInt64LE(BigInt(raw.indexOf(secret.data)), endOf(raw) - 12); }, { zip64: true }, true],
 ]) {
   test(`ZIP の改ざんで認証情報を読まされない：${name}`, async () => {
-    const raw = Buffer.from(await makeZip([{ ...one, store: true }, secret], options).arrayBuffer());
+    const raw = Buffer.from(await makeZip(options?.files ?? [{ ...one, store: true }, secret], options).arrayBuffer());
     const { books, leaks } = await watch(new Blob([change(raw) ?? raw]), secret.data);
     assert.deepEqual(leaks, []);
     if (harmless) assert.equal(books.length, 1);
     else assert.ok(hasMessage(/ZIP ファイルとして/)(books), String(books));
   });
 }
+
+test('目次の行・位置・長さをどう組み合わせて書き換えても、認証情報の中身を読まされない', async () => {
+  const small = { ...secret, data: 'home-wifi,secret\n' };
+  const genre = { name: 'CustomerGenres.csv', data: 'ASIN,Genre\nA1,ミステリー\n', store: true };
+  const same = (raw) => raw;
+  const hollow = (raw) => { rewrite(raw, CREDENTIALS, { crc: 0, packed: 0, size: 0 }); return raw; };
+  // 記述子付きの ZIP は、長さが目次にしか無い。つじつまを合わせて書き換えられると、記述子のつもりで確かめる 12 バイトだけが中身に当たる
+  for (const [options, most] of [[{}, 0], [{ zip64: true }, 0], [{ descriptor: 16 }, 12], [{ zip64: true, descriptor: 24 }, 12]]) {
+    const good = Buffer.from(await makeZip([{ ...one, store: true }, small, genre], options).arrayBuffer());
+    const [start, body] = [good.indexOf(one.data), good.indexOf(small.data)];
+    for (let offset = body - 30; offset < body + small.data.length + 30; offset++) {
+      for (const name of [one.name, genre.name]) {
+        for (const fit of [false, true]) {
+          for (const change of [same, forget, hollow]) {
+            const raw = Buffer.from(good);
+            rewrite(raw, name, { offset });
+            // 前のファイルの終わりも、書き換えた位置に合わせる
+            if (fit) rewrite(raw, one.name, { packed: offset - start - (options.descriptor ?? 0) });
+            const changed = change(raw);
+            if (changed.equals(good)) continue; // 元の位置と長さに当たった
+            const { books, leaks } = await watch(new Blob([changed]), small.data);
+            assert.equal(books.name, 'LoadError');
+            const total = leaks.reduce((sum, [a, b]) => sum + b - a, 0);
+            assert.ok(total <= (fit || change === hollow ? most : 0), JSON.stringify({ options, offset: offset - body, name, fit, change: change.name, leaks }));
+          }
+        }
+      }
+    }
+  }
+});
+
+test('空のファイルのデータ記述子が、たまたま長い形に見えても、認証情報を前のファイルの続きとして読まない', async () => {
+  // 記述子の手前にある、名前の終わりの sv と圧縮後の 2 バイトが、ちょうど広げた長さ（0x37673）になる ZIP
+  const files = (length) => [{ ...one, store: true }, { ...secret, data: 'x'.repeat(length) }, { name: 'empty.csv', data: '', store: true, packed: Buffer.from([3, 0]) }];
+  const build = async (length) => Buffer.from(await makeZip(files(length), { descriptor: 12 }).arrayBuffer());
+  const reach = (raw) => directoryOf(raw) - 20 - raw.indexOf(one.data);
+  const length = 0x37673 - reach(await build(0));
+  const raw = await build(length);
+  const [packed, front] = [reach(raw), directoryOf(raw) - 20];
+  assert.deepEqual([packed, raw.readUInt32LE(front + 4)], [0x37673, 0x37673]);
+  rewrite(raw, one.name, { crc: raw.readUInt32LE(front), packed, size: 2 });
+  const { books, leaks } = await watch(new Blob([forget(forget(raw, 'empty.csv'))]), files(length)[1].data);
+  assert.deepEqual([books.name, leaks], ['LoadError', []]);
+});
 
 test('名前からも先頭からも ZIP だと分からないファイルは、認証情報が入っているかもしれないので開かない', async () => {
   const raw = Buffer.from(await makeZip([one, secret]).arrayBuffer());
@@ -160,13 +313,13 @@ for (const [name, files, change, options] of [
   ['無圧縮の中身の 2024 を 1999 に', [{ ...one, store: true }], (raw) => raw.write('1999', raw.indexOf('2024'))],
   ['目次の CRC（無圧縮）', [{ ...one, store: true }], (raw) => flip(raw, recordOf(raw, one.name) + 16)],
   ['目次の CRC（圧縮）', [one], (raw) => flip(raw, recordOf(raw, one.name) + 16)],
-  ['目次の CRC（データ記述子付き）', [one], (raw) => flip(raw, recordOf(raw, one.name) + 16), { descriptor: true }],
+  ['目次の CRC（データ記述子付き）', [one], (raw) => flip(raw, recordOf(raw, one.name) + 16), { descriptor: 16 }],
   ['見出しの CRC', [one], (raw) => flip(raw, 14)],
   ['本の一覧ではなく、ジャンルの CSV だけが壊れている', kindleFiles(), (raw) => flip(raw, recordOf(raw, 'Kindle/Kindle.UnifiedLibraryIndex/CustomerGenres') + 16)],
   ['目次の CRC と長さが 0 に化けて、空のファイルに見える（データ記述子付き）', kindleFiles(), (raw) => {
     const at = recordOf(raw, 'Kindle/Kindle.UnifiedLibraryIndex/CustomerGenres') + 16;
     raw.fill(0, at, at + 12);
-  }, { descriptor: true }],
+  }, { descriptor: 16 }],
 ]) {
   test(`CRC の合わない ZIP は、壊れていると伝えて止める：${name}`, async () => {
     const raw = Buffer.from(await makeZip(files, options).arrayBuffer());
@@ -199,15 +352,15 @@ test('終端に書いてある目次の位置と長さを、つじつまが合�
 test('ZIP の目次の 1 ビットが壊れても、本や評価が黙って減らない', async () => {
   const csv = (name, rows) => ({ name: `${name}.csv`, data: `ASIN,${rows}` });
   const files = [one, csv('CustomerGenres', 'Genre\nA1,ミステリー'), csv('CustomerTags', 'Tag Name\nA1,3 Star'), csv('CustomerAuthorNameRelationship', 'Author Name\nA1,白川透子'), secret];
-  for (const zip64 of [false, true]) {
-    const raw = Buffer.from(await makeZip(files, { zip64 }).arrayBuffer());
+  for (const options of [{}, { zip64: true }, { descriptor: 16 }]) {
+    const raw = Buffer.from(await makeZip(files, options).arrayBuffer());
     const whole = await loadFiles([file('Kindle.zip', raw)]);
     assert.deepEqual([whole[0].genre, whole[0].star, whole[0].authors], ['ミステリー', 3, ['白川透子']]);
     // 7 ビットおきなら、どのバイトも 1 度は壊れる
     for (let i = recordOf(raw, one.name) * 8; i < raw.length * 8; i += 7) {
       raw[i >> 3] ^= 1 << (i & 7);
       const books = await loadFiles([file('Kindle.zip', raw)]).catch((error) => error);
-      if (!(books instanceof LoadError)) assert.deepEqual(books, whole, `${zip64} ${i}`);
+      if (!(books instanceof LoadError)) assert.deepEqual(books, whole, `${JSON.stringify(options)} ${i}`);
       raw[i >> 3] ^= 1 << (i & 7);
     }
   }
@@ -270,14 +423,31 @@ test('条件を満たす権利のうち最も早い日付を使う', async () =>
 });
 
 test('ZIP64・データ記述子・コメント・無圧縮・フォルダ', async () => {
-  const files = [{ name: 'フォルダ/', data: '', store: true }, { name: 'フォルダ/本.txt', data: 'あ'.repeat(5000) }, { name: 'b.txt', data: 'plain', store: true }];
-  for (const options of [{}, { zip64: true }, { descriptor: true }, { comment: 'PK\x05\x06'.repeat(20) }, { comment: 'x'.repeat(65535) }]) {
+  const files = [
+    { name: 'フォルダ/', data: '', store: true, descriptor: 0 },
+    { name: 'フォルダ/本.txt', data: 'あ'.repeat(5000) },
+    { name: 'b.txt', data: 'plain', store: true },
+    // 記述子付きの ZIP を書き直して、印（フラグ 8）だけを残す道具がある
+    { name: 'c.txt', data: 'known', flags: 8, descriptor: 0 },
+    { name: 'd.txt', data: '', store: true, flags: 8, descriptor: 0 },
+  ];
+  for (const options of [{}, { zip64: true }, ...[12, 16, 20, 24].map((descriptor) => ({ descriptor })), { zip64: true, descriptor: 24 }, { comment: 'PK\x05\x06'.repeat(20) }, { comment: 'x'.repeat(65535) }]) {
     const entries = await openZip(makeZip(files, options));
-    assert.deepEqual(entries.map((e) => e.name), ['フォルダ/本.txt', 'b.txt']);
-    assert.equal(await text(entries[0]), 'あ'.repeat(5000));
-    assert.equal(await text(entries[1]), 'plain');
+    assert.deepEqual(entries.map((e) => e.name), ['フォルダ/本.txt', 'b.txt', 'c.txt', 'd.txt']);
+    assert.deepEqual(await Promise.all(entries.map(text)), ['あ'.repeat(5000), 'plain', 'known', '']);
   }
   assert.deepEqual(await openZip(makeZip([])), []);
+  // 目次の順番が中身と違う ZIP と、目次にフラグ 8 を書かない ZIP
+  const raw = Buffer.from(await makeZip([one, { ...one, name: 'Digital.Content.Ownership.2.json' }], { descriptor: 16 }).arrayBuffer());
+  const [first, second, end] = [directoryOf(raw), raw.lastIndexOf('PK\x01\x02'), endOf(raw)];
+  raw.writeUInt16LE(0, first + 8);
+  const swapped = new Blob([raw.subarray(0, first), raw.subarray(second, end), raw.subarray(first, second), raw.subarray(end)]);
+  assert.deepEqual((await Promise.all((await openZip(swapped)).map(text))), [one.data, one.data]);
+  // ファイル数だけが上限を超え、目次の長さと位置は終端にもそのまま書いてある ZIP64
+  const counted = Buffer.from(await makeZip([one], { zip64: true }).arrayBuffer());
+  counted.writeUInt32LE(endOf(counted) - 76 - directoryOf(counted), endOf(counted) + 12);
+  counted.writeUInt32LE(directoryOf(counted), endOf(counted) + 16);
+  assert.equal((await openZip(new Blob([counted]))).length, 1);
   // Windows の Compress-Archive で更新すると、空のファイルに圧縮後の 2 バイトが残る
   const empty = { name: 'Kindle/CustomerGenres.csv', data: '', store: true, packed: Buffer.from([3, 0]) };
   assert.equal((await loadFiles([file('Kindle.zip', makeZip([...kindleFiles(), empty]))])).length, 10);
@@ -298,7 +468,7 @@ test('読めない ZIP は分かるエラーになる', async () => {
   await assert.rejects(loadFiles([file('Kindle.zip', unknown)]), hasMessage(/圧縮方式/));
 
   const damaged = Buffer.from(await makeZip([owner(data)]).arrayBuffer());
-  damaged.fill(0xff, 60, 80);
+  damaged.fill(0xff, 62, 80);
   await assert.rejects(loadFiles([file('Kindle.zip', damaged)]), hasMessage(/ZIP ファイルとして/));
 });
 
