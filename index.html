@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Kindle Wrapped｜買った本の記録が、めくれる読書史になる</title>
+  <meta name="description" content="Kindle.zip をブラウザに落とすだけで、購入推移・推し著者・ジャンル・買う時間帯が動くストーリーと共有画像になります。ファイルはどこにも送信しません。">
+  <meta property="og:title" content="Kindle Wrapped">
+  <meta property="og:description" content="買った本の記録が、めくれる読書史になる。ファイルはどこにも送信しません。">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#f4ead5">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <div id="home" class="home">
+    <header class="hero">
+      <h1>Kindle Wrapped</h1>
+      <p class="pitch"><span class="nb">買った本の記録が、</span><span class="nb">めくれる読書史になる。</span></p>
+    </header>
+
+    <section class="try" aria-labelledby="try-title">
+      <h2 id="try-title">データなしで今すぐ体験</h2>
+      <ul id="samples"></ul>
+    </section>
+
+    <section class="own" aria-labelledby="own-title">
+      <h2 id="own-title">自分の本棚で見る</h2>
+      <div class="drop" id="drop">
+        <p class="slot" aria-hidden="true"><span>Kindle<br>.zip</span></p>
+        <p class="drop-main">Kindle.zip をここにドロップ</p>
+        <button type="button" class="primary" id="pick">ファイルを選ぶ</button>
+        <p class="drop-sub">JSON と CSV も読めます</p>
+        <p class="drop-state" id="state" role="status"></p>
+        <input type="file" id="file" accept=".zip,.json,.csv,.tsv,.txt" multiple hidden>
+      </div>
+      <p class="safe">ファイルはブラウザの中だけで読み、どこにも送信しません。</p>
+    </section>
+
+    <section class="guide" aria-labelledby="guide-title">
+      <h2 id="guide-title">Kindle.zip のもらい方</h2>
+      <ol>
+        <li><p>Amazon の「<a href="https://www.amazon.co.jp/gp/privacycentral/dsar/preview.html" target="_blank" rel="noopener noreferrer">マイデータをリクエストする</a>」で「Kindle」を選んで送信する</p></li>
+        <li><p>メールの確認リンクを押し、準備完了の知らせを待つ（数日かかることも）</p></li>
+        <li><p>ダウンロードした Kindle.zip を、解凍せずにここへ落とす</p></li>
+      </ol>
+    </section>
+
+    <footer>
+      <p>Amazon とは関係のない個人制作のページです。Kindle は Amazon.com, Inc. またはその関連会社の商標です。サンプルの著者と本はすべて架空です。</p>
+      <p><a href="./licenses.txt">書体とデータのライセンス</a></p>
+    </footer>
+  </div>
+  <div id="story" class="story" hidden></div>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
