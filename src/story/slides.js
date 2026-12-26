@@ -269,7 +269,7 @@ function series({ stars: s, series: list, total }) {
 }
 
 const title = (stats, p) => ({
-  key: 'title', label: '称号', tone: 'ink',
+  key: 'title', label: '称号', tone: 'wall',
   body: html`
     <div class="copy">
       <p class="say in">この読書史に題名をつけるなら</p>
@@ -281,7 +281,7 @@ const title = (stats, p) => ({
     <div class="fig"><canvas class="cover" role="img" aria-label="「${p.title}」という題名の本の表紙"></canvas></div>`,
 });
 
-const share = () => ({ key: 'share', label: 'まとめ画像', tone: 'paper', body: null });
+const share = () => ({ key: 'share', label: '読書史カード', tone: 'wall', body: null });
 
 /** @returns {{key: string, label: string, tone: string, body: ReturnType<typeof html> | null}[]} */
 export const buildSlides = (stats, persona) =>

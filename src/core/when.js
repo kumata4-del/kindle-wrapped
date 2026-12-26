@@ -1,6 +1,6 @@
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const WEEKDAY = /^(?:sun|mon|tue|wed|thu|fri|sat)[a-z]*,? |\([日月火水木金土](?:曜日?)?\)/i;
-const TIME = /(?:,?[T ] *|(?<=日))(\d{1,2})[:時](\d{1,2})(?:[:分]\d{1,2}(?:[.,]\d+)?)?[分秒]? ?([ap]m)? ?(Z|UTC|GMT|JST|[+-]\d{2}(?::?\d{2})?)?$/i;
+const TIME = /(?:,?[T ] *|(?<=日))(\d{1,2})[:時](\d{1,2})(?:[:分](\d{1,2}(?:[.,]\d+)?))?[分秒]? ?([ap]m)? ?(Z|UTC|GMT|JST|[+-]\d{2}(?::?\d{2})?)?$/i;
 const EPOCH = /^\d{9,13}(\.\d+)?$/;
 const DATES = [
   /^(?<y>\d{4})(?<m>\d{2})(?<d>\d{2})$/,
@@ -41,18 +41,32 @@ function offsetMinutes(zone) {
   return (zone[0] === '-' ? -1 : 1) * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2)));
 }
 
-export function parseWhen(value, assume) {
+/** 時刻と時差が分かれば UTC の ms、分からなければ書いてあるままの年月日を返す */
+function read(value, assume) {
   const text = String(value ?? '').normalize('NFKC').replace(WEEKDAY, ' ').replace(/\s+/g, ' ').trim();
-  if (EPOCH.test(text)) return toJst(Number(text) * (Number(text) < 1e11 ? 1000 : 1));
+  if (EPOCH.test(text)) return Number(text) * (Number(text) < 1e11 ? 1000 : 1);
 
   const time = text.match(TIME);
   const date = parseDate(time ? text.slice(0, time.index).trim() : text);
   if (!date) return null;
-  if (!time || !date.d) return inRange({ ...date, h: -1 });
+  if (!time || !date.d) return { ...date, h: -1 };
 
-  const [, hour, minute, half, zone] = time;
+  const [, hour, minute, second = '0', half, zone] = time;
   const h = half ? (hour % 12) + (/p/i.test(half) ? 12 : 0) : Number(hour);
   if (h > 23 || minute > 59) return null;
-  if (!zone && assume === 'jst') return inRange({ ...date, h });
-  return toJst(Date.UTC(date.y, date.m - 1, date.d, h, minute - offsetMinutes(zone ?? 'Z')));
+  if (!zone && assume === 'jst') return { ...date, h };
+  return Date.UTC(date.y, date.m - 1, date.d, h, minute - offsetMinutes(zone ?? 'Z')) + Number(second.replace(',', '.')) * 1000;
+}
+
+export function parseWhen(value, assume) {
+  const when = read(value, assume);
+  return typeof when === 'number' ? toJst(when) : when && inRange(when);
+}
+
+/** 前後を比べるための ms。時刻が無ければその日の 0 時（UTC）。9999 年のような、期限なしを表す日付は null */
+export function parseMs(value) {
+  const when = read(value, 'utc');
+  if (when === null) return null;
+  const ms = typeof when === 'number' ? when : Date.UTC(when.y, (when.m || 1) - 1, when.d || 1);
+  return toJst(ms) && ms;
 }

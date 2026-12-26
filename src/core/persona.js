@@ -28,10 +28,11 @@ const nightFact = (s) => ['22時から3時台の購入', percent(s.rhythm.share.
 const genreFact = (s) => ['買ったジャンルの数', `${s.genres.list.length}`];
 const totalFact = (s) => ['手に入れた本', `${s.total.toLocaleString()}冊`];
 
-// name は縦書きで 2 行に割る位置で区切る。同じ強さなら上にあるものを採る
+// name は縦書きで 2 行に割る位置で区切る。band は、時間帯の称号が指す時間帯（stats.js の RHYTHMS）。同じ強さなら上にあるものを採る
 const TYPES = [
   {
     key: 'kaiyu',
+    band: 'night',
     name: ['深夜の', '知的回遊魚'],
     lead: '街が眠るころ、本の海を泳ぎだす。',
     body: ({ genres: { list: [a, b] } }) => `夜更けに冴えた頭で、ジャンルの潮目を渡っていく読者。昨日は${a.name}、今夜は${b.name}。寝不足は、この読書の副産物です。`,
@@ -89,6 +90,7 @@ const TYPES = [
   },
   {
     key: 'owl',
+    band: 'night',
     name: ['夜ふけの', '書店主'],
     lead: 'よその店が閉まるころ、開店します。',
     body: '一日のおわりに静かな画面をひらき、もう一冊だけ、と棚に並べていく読者。それが一冊で終わった夜は、あまりないはずです。',
@@ -97,6 +99,7 @@ const TYPES = [
   },
   {
     key: 'dawn',
+    band: 'morning',
     name: ['夜明けの', 'ページめくり'],
     lead: '目覚ましより先に、本をひらく。',
     body: 'だれにも邪魔されない時間が朝にあると知っている読者。あなたの一日は、もう一章ぶん先に始まっています。',
@@ -105,6 +108,7 @@ const TYPES = [
   },
   {
     key: 'commuter',
+    band: 'commute',
     name: ['車窓の', '読書家'],
     lead: '改札を抜けたら、次の一冊。',
     body: '行きと帰りの電車で、読む本も買う本も決まっていく読者。乗り過ごした駅の数だけ、いい本に出会ってきました。',
@@ -113,6 +117,7 @@ const TYPES = [
   },
   {
     key: 'lunch',
+    band: 'lunch',
     name: ['昼休みの', '密猟者'],
     lead: '午後の始業まで、あと10分。',
     body: 'ごはんのあとの短い時間に、獲物を一冊しとめて戻る読者。同僚はまだ、その成果に気づいていません。',
@@ -174,8 +179,8 @@ const TYPES = [
     name: ['季節風の', '読み手'],
     lead: 'その季節が来ると、本が増える。',
     body: '気温や日の長さと一緒に、読みたい気持ちが満ちてくる読者。本棚を見れば、いつが読書の旬かすぐに分かります。',
-    // 記録が 1 年に満たないと、暦の都合だけで季節が偏る
-    score: (s) => (s.total >= 20 && s.span?.months >= 12 ? lean(s.rhythm?.topSeason.share, 0.38, 0.6) : 0),
+    // 記録が 1 年に満たないと、暦の都合だけで季節が偏る。2 つの季節が並んでいたら、どちらが旬とも言えない
+    score: (s) => (s.total >= 20 && s.span?.months >= 12 && s.rhythm?.topSeason.clear ? lean(s.rhythm.topSeason.share, 0.38, 0.6) : 0),
     facts: (s) => [[`${s.rhythm.topSeason.name}に買った本`, percent(s.rhythm.topSeason.share)], totalFact(s)],
   },
   {
@@ -211,6 +216,6 @@ export function personaOf(stats, usual) {
   });
   const clear = scored.filter((s) => s.score >= CLEAR);
   const { type } = (clear.length ? clear : scored).reduce((a, b) => (b.rank > a.rank ? b : a));
-  const { key, name, lead, body, facts } = type;
-  return { key, name, title: name.join(''), lead, body: typeof body === 'function' ? body(stats) : body, facts: facts(stats) };
+  const { key, band, name, lead, body, facts } = type;
+  return { key, band, name, title: name.join(''), lead, body: typeof body === 'function' ? body(stats) : body, facts: facts(stats) };
 }

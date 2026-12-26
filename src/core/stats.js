@@ -86,7 +86,8 @@ function spanOf(all, period) {
     exact: told.filter((b) => b.m).length >= told.length * 0.95,
     months,
     text,
-    label: period !== 'all' ? `${period}年` : years.length > 1 ? `${years[0]}–${years.at(-1)}年` : `${years[0]}年`,
+    // 冊数と並べて書く期間。日付の分かる本が半分に満たなければ、全体の期間とは言えないので空にする
+    label: dated.length * 2 < told.length ? '' : period !== 'all' ? `${period}年` : years.length > 1 ? `${years[0]}–${years.at(-1)}年` : `${years[0]}年`,
   };
 }
 
@@ -161,6 +162,9 @@ const RHYTHMS = {
   weekend: ['週末まとめ買い派', (h, dow) => dow % 6 === 0, 2 / 7],
 };
 
+/** 総冊数の隣に書ける、よく買う時間。1 つに決まらないときと、夜の称号なのに昼が 1 位のようなときは '' */
+export const hourBeside = ({ band }, { hourClear, peakHour }) => (hourClear && (!band || RHYTHMS[band][1](peakHour, 1)) ? hourName(peakHour) : '');
+
 function rhythmOf(books) {
   const months = books.filter((b) => b.m);
   const days = months.filter((b) => b.d);
@@ -189,7 +193,7 @@ function rhythmOf(books) {
     const lean = (share[key] - base) / Math.sqrt(base * (1 - base));
     if (lean > strongest) [type, strongest] = [name, lean];
   }
-  // 均等なときの 1.3 倍を超え、並ぶものも無いときだけ、「よく買う曜日」「よく買う季節」と言う
+  // 均等なときの 1.3 倍を超え、並ぶものも無いときだけ、「よく買う時間」「よく買う曜日」「よく買う季節」と言う
   const isEven = (counts) => Math.max(...counts) <= (sum(counts) / counts.length) * 1.3;
   const leads = (counts) => !isEven(counts) && counts.filter((n) => n === Math.max(...counts)).length === 1;
   const peakDow = dows && leads(dows) ? topIndex(dows) : null;
@@ -203,6 +207,7 @@ function rhythmOf(books) {
   return {
     hours,
     peakHour: hours && topIndex(hours),
+    hourClear: Boolean(hours && leads(hours)),
     dows,
     peakDow,
     months: count(months, 12, (b) => b.m - 1),
@@ -230,6 +235,8 @@ function genresOf(books, timeline) {
   return {
     known: known.length,
     list,
+    // 総冊数の隣に書ける、1 位のジャンルの割合。ジャンルの分かる本が半分に満たなければ、全体のこととは言えないので null
+    topShare: known.length * 2 < books.length ? null : list[0].share,
     // 1 冊ずつ均等に散らばっていたら何ジャンル分か（多様さの実効数）
     variety: Math.exp(-sum(list.map((g) => g.share * Math.log(g.share)))),
     shift: shift.length > 1 ? shift : [],

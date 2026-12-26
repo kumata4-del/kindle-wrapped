@@ -2,8 +2,8 @@ import { cleanAuthors } from './authors.js';
 import { headerKey, parseCsv } from './csv.js';
 import { pickGenre } from './genres.js';
 import { cleanTitle, NO_TITLE } from './titles.js';
-import { parseWhen } from './when.js';
-import { LoadError } from './zip.js';
+import { parseMs, parseWhen } from './when.js';
+import { LoadError, PARALLEL } from './zip.js';
 
 // 許可リスト。ここに無い名前のファイルは中身を読まない
 const FILES = {
@@ -14,7 +14,6 @@ const FILES = {
   read: /^Kindle\.Devices\.autoMarkAsRead.*\.csv$/i,
 };
 const ORIGINS = ['purchase', 'prime', 'gift', 'promotional'];
-const PARALLEL = 24;
 
 function kindOf(name) {
   const base = name.split(/[\\/]/).pop();
@@ -22,7 +21,6 @@ function kindOf(name) {
 }
 
 export const isKindleFile = (name) => Boolean(kindOf(name));
-export const isOwnershipFile = (name) => kindOf(name) === 'owner';
 
 // Amazon の書き出しは、空の項目に Not Available と入れる
 const textOf = (value) => String(value ?? '').trim().replace(/^not (available|applicable)$/i, '');
@@ -95,7 +93,7 @@ function starOfTag(tag) {
 
 /** 評価を付け直すと前の行も期限付きで残るので、いちばん後まで有効なものを採る。期限の無い行は今も有効 */
 function starOf(rows = []) {
-  const order = (text) => orderOf(parseWhen(text, 'utc') ?? {});
+  const order = (text) => parseMs(text) ?? Infinity;
   const [latest] = rows.map(([tag, start, end]) => [starOfTag(tag), order(end), order(start)])
     .filter(([star]) => star)
     .sort((a, b) => b[1] - a[1] || b[2] - a[2] || b[0] - a[0]);
@@ -106,20 +104,13 @@ const isMarked = (rows = []) => rows.some(([, mark]) => !/^(no?|false|0)$/i.test
 
 export async function parseKindle(entries, onProgress) {
   const files = entries.filter((entry) => isKindleFile(entry.name));
-  if (!files.some((file) => isOwnershipFile(file.name))) {
+  if (!files.some((file) => kindOf(file.name) === 'owner')) {
     throw new LoadError('本の一覧（Digital.Content.Ownership で始まるファイル）が見つかりませんでした。Amazon の「マイデータをリクエストする」で「Kindle」を選び、届いた Kindle.zip を解凍せずに入れてください。');
   }
 
   const texts = { owner: [], author: [], genre: [], tag: [], read: [] };
-  let failure;
-  const readText = async (file) => {
-    try {
-      return new TextDecoder().decode(await file.bytes());
-    } catch (error) {
-      if (isOwnershipFile(file.name)) failure ??= error;
-      return '';
-    }
-  };
+  // 1 つでも壊れていたら、欠けた集計を黙って見せずに、ここで止まる
+  const readText = async (file) => new TextDecoder().decode(await file.bytes());
   for (let i = 0; i < files.length; i += PARALLEL) {
     const batch = files.slice(i, i + PARALLEL);
     const read = await Promise.all(batch.map(readText));
@@ -129,7 +120,7 @@ export async function parseKindle(entries, onProgress) {
 
   const books = ownedBooks(texts.owner.flatMap(parseRecords));
   if (!books.length) {
-    throw failure ?? new LoadError('ファイルは開けましたが、購入した Kindle 本が 1 冊も見つかりませんでした。読み放題やサンプルだけの記録は数えません。本を買ったアカウントで Amazon からデータを取り寄せ直してください。');
+    throw new LoadError('ファイルは開けましたが、購入した Kindle 本が 1 冊も見つかりませんでした。読み放題やサンプルだけの記録は数えません。本を買ったアカウントで Amazon からデータを取り寄せ直してください。');
   }
 
   const names = rowsByAsin(texts.author, 'ASIN', 'Author Name');

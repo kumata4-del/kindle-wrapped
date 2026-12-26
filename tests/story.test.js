@@ -7,7 +7,7 @@ import { shareText } from '../src/core/share.js';
 import { analyze, percent, yearsOf } from '../src/core/stats.js';
 import { NO_TITLE } from '../src/core/titles.js';
 import { SAMPLES } from '../src/samples/index.js';
-import { drawPoster } from '../src/poster.js';
+import { drawCover, drawPoster } from '../src/poster.js';
 import { buildSlides } from '../src/story/slides.js';
 import { THEMES } from '../src/themes.js';
 import { makeKindleZip } from './fixtures.js';
@@ -215,6 +215,7 @@ test('称号: 少ない記録や暦の都合から、癖を決めつけない', 
     patron: shelf(14, (i) => (i < 2 ? { authors: ['芹沢いろは'] } : {})),
     generous: shelf(300, (i) => ({ star: i < 15 ? 5 : i < 20 ? 3 : 0 })), // 300 冊のうち 20 冊しか評価していない
     weekender: shelf(100, (i) => (i % 9 < 5 ? weekend(i) : weekday(i))), // 平日にも 4 割以上買っている
+    season: shelf(40, (i) => ({ y: 2024 + ((i >> 1) % 2), m: i % 2 ? 4 : 10 })), // 春と秋が 20 冊ずつ
     steady: LIBRARIES.steady.filter((b) => b.y !== 2025 || b.m !== 8), // 1 冊も買わなかった月がある
   })) assert.notEqual(titleOf(books).key, key, key);
 });
@@ -311,33 +312,112 @@ test('文は、同数の 1 位や 1 冊だけのときも事実と合う', () =>
   assert.doesNotMatch(text([2012, 2015, 2020, 2023].map((y) => book({ id: `${y}`, title: `本${y}`, y, m: 1, d: 1 })), 'open'), /1ヶ月に/);
 });
 
-/** まとめ画像に描かれる文字。隣り合う描画は | で区切る */
-function drawn(stats, format = 'tall') {
+/**
+ * 読書史カードと表紙に描かれる文字。隣り合う描画は | で区切る。縦書きは 1 字ずつ描かれる。
+ * ink は数字の字面の濃さで、0 ならどこも字の外。塗った四角は [色, x, y, 幅, 高さ] で rects に足す
+ */
+function drawn(stats, format = 'tall', ink = 255, rects = []) {
   const words = [];
-  const ctx = new Proxy({}, {
-    get: (_, key) => (key === 'measureText' ? (s) => ({ width: s.length * 20 }) : key === 'fillText' ? (s) => words.push(s) : () => {}),
-    set: () => true,
-  });
-  drawPoster(ctx, format, { stats, persona: personaOf(stats), theme: THEMES.sumi });
+  const known = {
+    canvas: {},
+    measureText(s) {
+      const size = parseFloat(/[\d.]+(?=px)/.exec(this.font));
+      return { width: s.length * size, actualBoundingBoxLeft: 0, actualBoundingBoxRight: s.length * size, actualBoundingBoxAscent: size };
+    },
+    fillText: (s) => words.push(s),
+    fillRect: (...rect) => rects.push([known.fillStyle, ...rect]),
+    getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+    getImageData: () => ({ width: 1e9, data: new Proxy({}, { get: () => ink }) }),
+  };
+  const ctx = new Proxy(known, { get: (_, key) => known[key] ?? (() => {}) });
+  globalThis.document = { createElement: () => ({ getContext: () => ctx }) };
+  const view = { stats, persona: personaOf(stats), theme: THEMES.sumi };
+  if (format === 'cover') drawCover(document.createElement(), view); else drawPoster(ctx, format, view);
+  delete globalThis.document;
   return words.join('|');
 }
 
-test('まとめ画像の文字は、画面と同じ事実を書く', () => {
-  const night = SAMPLES[0].load();
-  for (const format of ['tall', 'wide']) {
-    const stats = analyze(night);
-    assert.match(drawn(stats, format), /420\|冊/);
-    assert.match(drawn(stats, format), new RegExp(stats.authors.top[0].name));
-    assert.doesNotMatch(drawn(maskNames(stats), format), new RegExp(stats.authors.top.map((a) => a.name).join('|')));
+test('読書史カードの文字は、画面と同じ事実を書く', () => {
+  const stats = analyze(SAMPLES[0].load());
+  const { name, lead } = personaOf(stats);
+  const names = stats.authors.top.map((a) => a.name);
+  const upright = (text) => [...text].join('|');
+  const spines = (text) => names.filter((author) => text.includes(upright(author)));
+  for (const format of ['tall', 'wide', 'cover']) {
+    const [card, masked] = [drawn(stats, format), drawn(maskNames(stats), format)];
+    const facts = [upright(lead), `${names[0]}を`, `★|5|は|${stats.stars.five}|冊`, '#KindleWrapped'];
+    for (const part of ['420|冊', '2023–2026|年', upright(name.join('')), ...format === 'cover' ? [] : facts]) assert.ok(card.includes(part), `${format}: ${part}`);
+    assert.ok(spines(card).length > 2);
+    assert.deepEqual(spines(masked), []);
+    assert.doesNotMatch(masked, new RegExp(`${names.join('|')}|〓`));
+    if (format !== 'cover') assert.deepEqual(spines(drawn(stats, format, 0)), []); // 数字の縁で切れる字は刷らない
   }
   // どの月も 7 冊で、時刻の無い記録
   const even = Array.from({ length: 84 }, (_, i) => book({ id: String(i), title: `本${i}`, authors: [`著者${hira(i)}`], genre: i ? 'マンガ' : 'エッセイ', y: 2024, m: (i % 12) + 1, d: 1 + (i % 28) }));
-  assert.doesNotMatch(drawn(analyze(even)), /よく買う季節/);
-  assert.doesNotMatch(drawn(analyze(even.filter((b, i) => b.m < 6 || i % 2))), /よく買う季節/); // 春と冬が 21 冊ずつ
-  assert.match(drawn(analyze(even.filter((b, i) => [3, 4, 5].includes(b.m) || i % 2))), /よく買う季節\|春/);
-  assert.match(drawn(analyze(even)), /出会った著者/);
+  assert.doesNotMatch(drawn(analyze(even)), /買うのは/);
+  assert.doesNotMatch(drawn(analyze(even.filter((b, i) => b.m < 6 || i % 2))), /買うのは/); // 春と冬が 21 冊ずつ
+  assert.match(drawn(analyze(even.filter((b, i) => [3, 4, 5].includes(b.m) || i % 2))), /買うのは春/);
+  // 時刻が散らばっているときと、2 つの時刻が並んでいるときは、よく買う時間を決めつけない
+  for (const hour of [(i) => i % 24, (i) => 22 + (i % 2)]) {
+    const stats = analyze(even.map((b, i) => ({ ...b, h: hour(i) })));
+    assert.doesNotMatch(drawn(stats) + shareText(stats, { title: '' }, false), /買う(?:のは|時間)/);
+  }
+  assert.doesNotMatch(drawn(analyze(shelf(97, (i) => ({ h: i % 24 })))), /買うのは/); // 1 冊だけ多い時刻がある
+  // 夜の称号の隣に、「買うのは昼12時台」と書かない
+  const noon = analyze(shelf(200, (i) => ({ h: i % 9 ? [22, 23, 0, 1, 2, 3][i % 6] : 12 })).map((b, i) => (i % 9 === 4 ? { ...b, h: 12 } : b)));
+  assert.deepEqual([personaOf(noon).key, noon.rhythm.peakHour, noon.rhythm.hourClear], ['owl', 12, true]);
+  assert.doesNotMatch(drawn(noon) + shareText(noon, personaOf(noon), false), /買うのは昼|買う時間/);
+  // 日付やジャンルの分かる本が半分に満たなければ、冊数の隣に期間や割合を書かない
+  const partly = analyze(shelf(100, (i) => (i < 10 ? {} : { y: 0, m: 0, d: 0, h: -1, genre: '' })));
+  assert.doesNotMatch(drawn(partly) + drawn(partly, 'cover') + shareText(partly, { title: '' }, false), /20[0-9]{2}|%/);
+  assert.match(shareText(partly, { title: '' }, false), /^わたしの本棚は100冊/);
+  // 同数で並ぶジャンルは、推しと呼ばない
+  assert.doesNotMatch(shareText(analyze(shelf(20, (i) => ({ genre: ten[i % 5] }))), { title: '' }, false), /推しジャンル/);
+  // 1 冊ずつの著者は、推しとして挙げない
+  assert.doesNotMatch(drawn(analyze(even)), /著者[^|]*を/);
   const manga = shelf(300, (i) => ({ genre: i ? 'マンガ' : 'エッセイ' }));
-  assert.match(drawn(analyze(manga)), /1\|%未満/);
+  assert.match(drawn(analyze(manga)), /99%\|マンガが/);
+  // 書名しか無い記録でも、帯は空にしない
+  assert.match(drawn(analyze(shelf(3, () => ({ authors: [], genre: '', y: 0, m: 0, d: 0, h: -1 })))), /読書史\|わたしの/);
+});
+
+test('読書史カードは、極端な名前や冊数でも崩れない', () => {
+  // 英語の名前は寝かせてひと続きに刷る。頭文字だけなら立てたままにする
+  const latin = drawn(analyze(shelf(420, (i) => ({ authors: [['CLAMP', 'CLAMP', 'Stephen King', 'J.K.ローリング'][i % 4]] }))));
+  for (const part of ['Stephen| |King|', 'J|・|K|・|ロ|ー|リ', 'C|L|A|M|P']) assert.ok(latin.includes(part), part);
+  // 先頭の長い名前が背に入らなくても、あとに続く名前は刷る
+  const long = 'アレクサンドラ・ヴィルヘルミナ・クリストファーソン';
+  assert.match(drawn(analyze(shelf(420, (i) => ({ authors: [i % 5 < 3 ? long : '芹沢いろは'] }))), 'wide'), /芹\|沢\|い\|ろ\|は/);
+  // 帯に書ける事実が、長いジャンル名 1 つだけ
+  assert.match(drawn(analyze(shelf(30, () => ({ authors: [], genre: `${long}全集`, m: 0, d: 0, h: -1 }))), 'wide'), /が\|100%\|2024–2025\|年/);
+  // 1 行目に 2 つ並ばないときも、2 行目に入る事実と期間は残す
+  assert.match(drawn(analyze(SAMPLES[0].load(), 2023), 'wide'), /40%\|栂野まひろを\|7\|冊、買うのは深夜\|0\|時台.*　\|2023\|年/);
+  // 前置きが 2 行になる 13 文字のジャンル名。下から積む事実を減らして、帯の上端を越えない
+  assert.doesNotMatch(drawn(analyze(shelf(60, (i) => ({ genre: i % 2 ? '郷土資料と自費出版の本の棚' : ten[i % 10], authors: ['芹沢いろは'], h: 1, star: 5 })))), /★/);
+  // 2 行に割るときに、2 文字ぶんの長さを持つ字を割らない
+  assert.ok(drawn(analyze(shelf(48, (i) => ({ authors: [i % 2 ? '東京都立日本文学資𠮷料研究所' : `著者${hira(i)}`] })))).isWellFormed());
+});
+
+test('読書史カードの棚は、冊数・ジャンル・月ごとの冊数に合う', () => {
+  const { hot } = THEMES.sumi.card;
+  /** 棚に並んだ本の [色, x, y, 幅, 高さ]。どの本も、境い目の線を塗ったすぐあとに塗る */
+  const spines = (stats, format) => {
+    const rects = [];
+    drawn(stats, format, 255, rects);
+    return rects.filter((_, i) => rects[i - 1]?.[1] === -1.5);
+  };
+  for (const format of ['tall', 'wide', 'cover']) {
+    for (let n = 1; n <= 60; n++) {
+      const stats = analyze(shelf(n));
+      const books = spines(stats, format);
+      assert.ok(books.length > 0 && books.length <= n, `${format}: ${n} 冊なのに ${books.length} 冊並ぶ`);
+      assert.equal(books.filter(([color]) => color === hot).length, Math.round(books.length * stats.genres.list[0].share));
+    }
+    // 1 月に 10 冊、2 月に 30 冊
+    const books = spines(analyze(shelf(40, (i) => ({ y: 2024, m: i < 10 ? 1 : 2 }))), format);
+    assert.ok(books[0][4] < books.at(-1)[4] * 0.9, format);
+    assert.deepEqual(spines(analyze(shelf(40)), format), spines(analyze(shelf(40)), format)); // 同じデータからは、いつも同じ絵
+  }
 });
 
 test('伏せ字にすると、著者名と書名がどこにも残らない', async () => {
@@ -345,6 +425,7 @@ test('伏せ字にすると、著者名と書名がどこにも残らない', as
   for (const books of shelves) {
     for (const { period, stats, persona } of views(books)) {
       const masked = maskNames(stats);
+      assert.deepEqual(personaOf(masked), personaOf(stats)); // 称号も伏せたあとの値から作るので、伏せても変わらないこと
       const shown = JSON.stringify(masked) + markup(buildSlides(masked, persona)) + shareText(masked, persona, true);
       // 1 文字の名前や、称号の文に普通に出てくる語は、偶然の一致と区別できないので見ない
       const fixed = JSON.stringify(persona) + markup(buildSlides(analyze([]), persona));
@@ -371,6 +452,7 @@ test('紹介文は X の 1 投稿に収まる', () => {
   const weight = (text) => [...text].reduce((w, c) => w + (c.codePointAt(0) < 0x1100 ? 1 : 2), 0);
   const long = shelf(3000, () => ({ authors: ['アレクサンドラ・ヴィルヘルミナ・クリストファーソン・ジュニア'], genre: '郷土資料と自費出版とその他の棚', star: 5 }));
   assert.match(shareText(analyze(long), { title: '' }, false), /推し著者：.{23}…（3000冊）/);
+  assert.ok(shareText(analyze(shelf(2, () => ({ authors: [`${'あ'.repeat(22)}𠮷野家の著者`] }))), { title: '' }, false).isWellFormed());
   for (const books of [...SAMPLES.map((s) => s.load()), ...Object.values(LIBRARIES), long]) {
     for (const { stats, persona } of views(books)) {
       const text = shareText(stats, persona, false);

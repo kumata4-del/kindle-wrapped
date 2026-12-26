@@ -5,7 +5,8 @@
 ## いまの状態
 
 - 依頼された機能はすべて動く。`docs/` は公開できるビルド済みの状態。push はしていない。
-- 残っているのは、オーナーの実データでの確認と公開だけ（`TASKS.md`）。
+- 2026-12-27 に、外部レビューの指摘 4 件（ZIP の終端の探し方、目次の改ざん、CRC、評価の時分秒）を直し、読書史カードと表紙を作り直した。
+- 残っているのは、オーナーの実データでの確認、iPhone の Safari で画像を保存する確認、公開の 3 つ（`TASKS.md`）。
 
 ## 動かし方
 
@@ -17,8 +18,9 @@ npm run build      # docs/ に出力。ソースを直したら必ず実行し�
 python -X utf8 tests/browser.py pc      # 実 Chrome で docs/ を検査。tall（390×844）と short（844×390）も
 ```
 
-- `tests/browser.py` は Python の Playwright と、PC に入っている Chrome を使う。1 画角およそ 1 分。`--only night|think|slow|odd` で一部だけ、`--shots 保存先` でスクリーンショットと PNG を残す。
-- 起動前に共有ロック（このフォルダの 1 つ上にある `.chrome_webgl.lock`）を取り、終わったら放す。PC 全体で Chrome は 1 本だけという決まりなので、ロックを外して動かさない。
+- Node 24 を使う。
+- `tests/browser.py` は Python の Playwright と、PC に入っている Chrome を使う。Windows 専用で、1 画角 1〜2 分。`--only night|think|slow|odd` で一部だけ、`--shots 保存先` でスクリーンショットと PNG を残す。
+- 起動前に共有ロック（`~/orca/projects/.chrome_webgl.lock`。場所はコードの `LOCK` に固定）を取り、終わったら放す。PC 全体で Chrome は 1 本だけという決まりなので、ロックを外して動かさない。ほかの検査が動いていれば、終わるまで待つ。
 
 ## コードの読み始め
 
@@ -29,11 +31,13 @@ python -X utf8 tests/browser.py pc      # 実 Chrome で docs/ を検査。tall�
 | 称号の条件と文 | `src/core/persona.js` |
 | スライドの中身と文 | `src/story/slides.js` |
 | めくり、自動再生、期間・配色・伏せ字の切り替え | `src/story/story.js` |
-| まとめ画像 | `src/poster.js` |
+| 最後の 1 枚の操作（縦横、保存、コピー） | `src/story/share.js`。紹介文は `src/core/share.js` |
+| 読書史カード（PNG 2 種）と表紙の絵 | `src/poster.js`。色は `src/themes.js` の `card` と `wall` |
 
 ## 触るときに気をつけること
 
-- ZIP は許可リスト（`src/core/kindle.js` の `FILES`）にある 5 種類だけを読む。`Frustration Free Setup Credentials.csv` は中身のバイトにも触れない。この性質は `tests/io.test.js` が見張っている。
+- ZIP は許可リスト（`src/core/kindle.js` の `FILES`）にある 5 種類だけを読む。壊れても書き換えられてもいない ZIP では、`Frustration Free Setup Credentials.csv` の中身に 1 バイトも触れない（壊れた物と書き換えられた物は `SPEC.md` の「`Kindle.zip`」）。この性質は `tests/io.test.js` が見張っている。
+- カードの見た目を直したら、3 配色、縦横、伏せ字、1 冊、1,900 冊、長い著者名を必ず目で見る。`tests/browser.py` の `--shots` で PNG が残る。文字が切れていないかまでは、自動では分からない。
 - オーナーの実データは読まない・置かない。試すときは合成 ZIP（`tests/fixtures.js`、`tests/browser.py`）を使う。
 - 著者名や書名を新しく画面へ出すときは、`src/core/mask.js` の伏せ字も足す。
 - 差し込む文字は必ず `html` テンプレート（`src/dom.js`）を通す。書名には `<` や `&` が入る。
@@ -43,6 +47,7 @@ python -X utf8 tests/browser.py pc      # 実 Chrome で docs/ を検査。tall�
 ## 分かっている限界
 
 - 本物の `Kindle.zip`、iPhone の Safari、Firefox では試していない。検査は合成データと PC の Chrome（画面の大きさとタッチだけスマホに合わせたもの）で行った。
+- ZIP の照合は厳しい。最後に余分なバイトが付いただけの ZIP も断る。本物の `Kindle.zip` が「ZIP ファイルとして読み取れませんでした」になったら、ダウンロードし直す前に `src/core/zip.js` の `findDirectory` と `locate` を疑う。
 - マンガとライトノベルでは、カタカナの筆名の作家より、漢字名の絵師が主著者になることがある（`src/core/authors.js` の `rank`）。
 - サンプルの題名はすべて創作だが、同じ題名の実在の本が無いかは一部しか調べていない。
 - 巻数が別の列にある一覧では、シリーズとしては数えない（書名に巻数があるときだけ数える）。

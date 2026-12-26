@@ -4,7 +4,7 @@ import { analyze, yearsOf } from '../core/stats.js';
 import { personaOf } from '../core/persona.js';
 import { maskNames } from '../core/mask.js';
 import { THEMES, toneStyle } from '../themes.js';
-import { drawCover, loadFonts, raysOf } from '../poster.js';
+import { drawCover, loadFonts } from '../poster.js';
 import { buildSlides } from './slides.js';
 import { mountShare } from './share.js';
 
@@ -70,9 +70,10 @@ export function openStory(root, books, { theme, onTheme, onClose }) {
   $('[data-act=close]').insertAdjacentHTML('afterbegin', icon('close'));
 
   function build() {
-    const stats = analyze(books, state.period);
+    const all = analyze(books, state.period);
+    const stats = state.masked ? maskNames(all) : all;
     const usual = state.period === 'all' ? null : analyze(books);
-    view = { stats: state.masked ? maskNames(stats) : stats, persona: personaOf(stats, usual), theme: THEMES[state.theme], masked: state.masked, period: state.period };
+    view = { stats, persona: personaOf(stats, usual), theme: THEMES[state.theme], masked: state.masked, period: state.period };
     const key = slides[state.at]?.key;
     slides = buildSlides(view.stats, view.persona);
     state.at = Math.max(0, slides.findIndex((s) => s.key === key));
@@ -116,18 +117,9 @@ export function openStory(root, books, { theme, onTheme, onClose }) {
     if (slide.key === 'share') mountShare(el, view, { theme: setTheme, mask: setMask });
     el.querySelectorAll('button,input')[held]?.focus(); // キーボードで配色や伏せ字を替えた人を、同じボタンに残す
     const cover = el.querySelector('canvas.cover');
-    if (cover) paintCover(cover);
+    if (cover) drawCover(cover, view);
     if (!calm.matches) el.querySelectorAll('[data-count]').forEach(countUp);
     sync();
-  }
-
-  function paintCover(canvas) {
-    const { stats, persona } = view;
-    canvas.width = 800;
-    canvas.height = 1200;
-    drawCover(canvas.getContext('2d'), 800, 1200, {
-      name: persona.name, rays: raysOf(stats), tone: view.theme.alt, band: [`${stats.total.toLocaleString('ja-JP')}冊`, `${stats.span ? `${stats.span.label}の` : 'わたしの'}読書史`],
-    });
   }
 
   /** 進行バーとボタンの見た目を状態に合わせる */
@@ -165,7 +157,7 @@ export function openStory(root, books, { theme, onTheme, onClose }) {
   const setTheme = (id) => { state.theme = id; onTheme(id); refresh(); };
   const setMask = (v) => { state.masked = v; refresh(); };
   /** 書体の差し替わりで行がずれないよう、出てくる文字の書体を先に読む。遅い回線では待ちすぎない */
-  const fonts = () => Promise.race([loadFonts(slides.map((s) => String(s.body)), view.persona), new Promise((r) => { setTimeout(r, 2500); })]);
+  const fonts = () => Promise.race([loadFonts(slides.map((s) => String(s.body)), view.persona, view.stats.genres, view.stats.authors), new Promise((r) => { setTimeout(r, 2500); })]);
 
   on(root, 'click', (e) => {
     const b = e.target.closest('button');

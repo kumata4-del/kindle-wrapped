@@ -21,9 +21,8 @@ export function makeZip(files, { comment = '', descriptor = false, zip64 = false
     return chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   };
 
-  for (const { name, data, store = false, flags = 0 } of files) {
+  for (const { name, data, store = false, flags = 0, packed = store ? Buffer.from(data) : deflateRawSync(data) } of files) {
     const raw = Buffer.from(data);
-    const packed = store ? raw : deflateRawSync(raw);
     const path = Buffer.from(name);
     const flag = 0x800 | flags | (descriptor ? 8 : 0);
     const method = store ? 0 : 8;
@@ -34,8 +33,9 @@ export function makeZip(files, { comment = '', descriptor = false, zip64 = false
       : Buffer.alloc(0);
 
     // データ記述子付きのときは、ローカルヘッダーの CRC とサイズが 0 になる
-    const known = descriptor ? [] : [[14, 4, crc], [18, 4, packed.length], [22, 4, raw.length]];
-    offset += add(parts, block(30, [[0, 4, 0x04034b50], [4, 2, 20], [6, 2, flag], [8, 2, method], ...known, [26, 2, path.length]]), path, packed);
+    const known = descriptor ? [] : [[14, 4, crc], [18, 4, zip64 ? FULL : packed.length], [22, 4, zip64 ? FULL : raw.length]];
+    const long = zip64 ? block(20, [[0, 2, 1], [2, 2, 16], [4, 8, raw.length], [12, 8, packed.length]]) : Buffer.alloc(0);
+    offset += add(parts, block(30, [[0, 4, 0x04034b50], [4, 2, 20], [6, 2, flag], [8, 2, method], ...known, [26, 2, path.length], [28, 2, long.length]]), path, long, packed);
     if (descriptor) offset += add(parts, block(16, [[0, 4, 0x08074b50], [4, 4, crc], [8, 4, packed.length], [12, 4, raw.length]]));
 
     directory.push(block(46, [

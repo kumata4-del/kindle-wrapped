@@ -62,20 +62,175 @@ test('合成 Kindle.zip の全項目を読む', async () => {
   assert.deepEqual(progress.at(-1), [19, 19]);
 });
 
+/** ZIP を読ませ、結果と、secret の中身に重なった読み取りを返す */
+async function watch(zip, secret) {
+  const start = Buffer.from(await zip.arrayBuffer()).indexOf(secret);
+  assert.ok(start > 0);
+  const watched = spy(zip, 'Kindle.zip');
+  const books = await loadFiles([watched]).catch((error) => error);
+  return { books, reads: watched.reads, leaks: watched.reads.filter(([a, b]) => a < start + secret.length && b > start) };
+}
+
 for (const options of [{}, { zip64: true }, { descriptor: true }]) {
   test(`許可していないファイルの中身は 1 バイトも読まない ${JSON.stringify(options)}`, async () => {
     const files = kindleFiles();
-    const zip = makeZip(files, options);
-    const raw = Buffer.from(await zip.arrayBuffer());
-    const secret = files.find((f) => f.name === CREDENTIALS).data;
-    const start = raw.indexOf(secret);
-    assert.ok(start > 0);
-    const watched = spy(zip, 'Kindle.zip');
-    assert.equal((await loadFiles([watched])).length, 10);
-    assert.ok(watched.reads.length > 20);
-    assert.deepEqual(watched.reads.filter(([a, b]) => a < start + secret.length && b > start), []);
+    const { books, reads, leaks } = await watch(makeZip(files, options), files.find((f) => f.name === CREDENTIALS).data);
+    assert.equal(books.length, 10);
+    assert.ok(reads.length > 20);
+    assert.deepEqual(leaks, []);
   });
 }
+
+const secret = { name: CREDENTIALS, data: 'home-wifi,secret\n'.repeat(5000), store: true };
+const one = owner(JSON.stringify(ownership('A1', '本', '2024-06-01T00:00:00Z')));
+
+test('ZIP のコメントが何バイトでも、最後に入った認証情報の中身には触れない', async () => {
+  for (const zip64 of [false, true]) {
+    for (const length of [0, 1, 21, 22, 23, 45, 46, 47, 100, 1000, 65535]) {
+      const options = { zip64, comment: 'x'.repeat(length) };
+      const { books, leaks } = await watch(makeZip([one, secret], options), secret.data);
+      assert.deepEqual([books.length, leaks], [1, []], JSON.stringify([zip64, length]));
+      // 目次がいちばん短くなる、短い名前の 1 件だけの ZIP
+      const alone = await watch(makeZip([{ ...secret, name: 'credentials' }], options), secret.data);
+      assert.deepEqual([alone.books.name, alone.leaks], ['LoadError', []], JSON.stringify([zip64, length]));
+    }
+  }
+});
+
+/** 目次（中央ディレクトリ）の、name の行の位置 */
+const recordOf = (raw, name) => raw.lastIndexOf(name) - 46;
+const endOf = (raw) => raw.length - 22;
+/** 所有権 JSON の検査値・長さ・位置を、認証情報のものに差し替える */
+function redirect(raw) {
+  const [from, to] = [recordOf(raw, CREDENTIALS), recordOf(raw, one.name)];
+  raw.copy(raw, to + 16, from + 16, from + 28);
+  raw.copy(raw, to + 42, from + 42, from + 46);
+}
+/** 認証情報を目次の直前の空のファイルに見せかけ、その手前までを所有権 JSON にする。書き換えるのは目次だけ */
+function swallow(raw, zip64) {
+  const to = recordOf(raw, one.name) - 30 - CREDENTIALS.length;
+  for (const [name, size, offset] of [[one.name, to - raw.indexOf(one.data), 0], [CREDENTIALS, 0, to]]) {
+    if (zip64) [size, size, offset].forEach((value, i) => raw.writeBigUInt64LE(BigInt(value), raw.lastIndexOf(name) + name.length + 4 + i * 8));
+    else [[20, size], [24, size], [42, offset]].forEach(([field, value]) => raw.writeUInt32LE(value, recordOf(raw, name) + field));
+  }
+}
+
+for (const [name, change, options, harmless] of [
+  ['所有権 JSON の行を、認証情報の行とそっくりにする', redirect],
+  ['そのうえ、認証情報の行を目次から消す', (raw) => {
+    redirect(raw);
+    const from = recordOf(raw, CREDENTIALS);
+    raw.writeUInt32LE(from - raw.readUInt32LE(endOf(raw) + 16), endOf(raw) + 12);
+    return Buffer.concat([raw.subarray(0, from), raw.subarray(endOf(raw))]);
+  }],
+  ['所有権 JSON の位置を、認証情報の中身の途中にする', (raw) => { raw.writeUInt32LE(raw.indexOf(secret.data) + 100, recordOf(raw, one.name) + 42); }],
+  ['所有権 JSON の長さを、認証情報に届くまで広げる', (raw) => { for (const at of [20, 24]) raw.writeUInt32LE(one.data.length + 9000, recordOf(raw, one.name) + at); }],
+  ['所有権 JSON を認証情報の終わりまで広げ、認証情報を空にする', (raw) => swallow(raw, false)],
+  ['そのうえ、解凍後の長さは元のままにする', (raw) => { swallow(raw, false); raw.writeUInt32LE(Buffer.byteLength(one.data), recordOf(raw, one.name) + 24); }],
+  ['所有権 JSON を認証情報の終わりまで広げ、認証情報を空にする（ZIP64）', (raw) => swallow(raw, true), { zip64: true }],
+  ['所有権 JSON の見出しの余白を、認証情報に届くまで広げる', (raw) => { raw.writeUInt16LE(9000, 28); }],
+  ['目次の位置を、認証情報の中身にする', (raw) => {
+    raw.writeUInt32LE(secret.data.length, endOf(raw) + 12);
+    raw.writeUInt32LE(raw.indexOf(secret.data), endOf(raw) + 16);
+  }],
+  // この位置は使わないので、書き換えられても正しく読める
+  ['ZIP64 の終端の位置を、認証情報の中身にする', (raw) => { raw.writeBigUInt64LE(BigInt(raw.indexOf(secret.data)), endOf(raw) - 12); }, { zip64: true }, true],
+]) {
+  test(`ZIP の改ざんで認証情報を読まされない：${name}`, async () => {
+    const raw = Buffer.from(await makeZip([{ ...one, store: true }, secret], options).arrayBuffer());
+    const { books, leaks } = await watch(new Blob([change(raw) ?? raw]), secret.data);
+    assert.deepEqual(leaks, []);
+    if (harmless) assert.equal(books.length, 1);
+    else assert.ok(hasMessage(/ZIP ファイルとして/)(books), String(books));
+  });
+}
+
+test('名前からも先頭からも ZIP だと分からないファイルは、認証情報が入っているかもしれないので開かない', async () => {
+  const raw = Buffer.from(await makeZip([one, secret]).arrayBuffer());
+  raw[0] ^= 1;
+  for (const name of ['Kindle', 'Kindle.zip.download', 'Kindle.part2', 'photo.jpg']) {
+    const watched = spy(new Blob([raw]), name);
+    await assert.rejects(loadFiles([watched]), hasMessage(/この形式のファイルは読めません/));
+    assert.deepEqual(watched.reads, [[0, 4]], name);
+  }
+});
+
+const flip = (raw, at) => { raw[at] ^= 1; };
+for (const [name, files, change, options] of [
+  ['無圧縮の中身の 2024 を 1999 に', [{ ...one, store: true }], (raw) => raw.write('1999', raw.indexOf('2024'))],
+  ['目次の CRC（無圧縮）', [{ ...one, store: true }], (raw) => flip(raw, recordOf(raw, one.name) + 16)],
+  ['目次の CRC（圧縮）', [one], (raw) => flip(raw, recordOf(raw, one.name) + 16)],
+  ['目次の CRC（データ記述子付き）', [one], (raw) => flip(raw, recordOf(raw, one.name) + 16), { descriptor: true }],
+  ['見出しの CRC', [one], (raw) => flip(raw, 14)],
+  ['本の一覧ではなく、ジャンルの CSV だけが壊れている', kindleFiles(), (raw) => flip(raw, recordOf(raw, 'Kindle/Kindle.UnifiedLibraryIndex/CustomerGenres') + 16)],
+  ['目次の CRC と長さが 0 に化けて、空のファイルに見える（データ記述子付き）', kindleFiles(), (raw) => {
+    const at = recordOf(raw, 'Kindle/Kindle.UnifiedLibraryIndex/CustomerGenres') + 16;
+    raw.fill(0, at, at + 12);
+  }, { descriptor: true }],
+]) {
+  test(`CRC の合わない ZIP は、壊れていると伝えて止める：${name}`, async () => {
+    const raw = Buffer.from(await makeZip(files, options).arrayBuffer());
+    change(raw);
+    await assert.rejects(loadFiles([file('Kindle.zip', raw)]), hasMessage(/ZIP ファイルとして/));
+  });
+}
+
+test('終端の長さが合わない ZIP でも、認証情報の中身まで終端を探しに行かない', async () => {
+  for (const zip64 of [false, true]) {
+    const raw = Buffer.from(await makeZip([one, secret], { zip64 }).arrayBuffer());
+    const long = Buffer.from(raw);
+    flip(long, raw.length - 2);
+    for (const broken of [long, Buffer.concat([raw, Buffer.alloc(1)])]) {
+      const { books, leaks } = await watch(new Blob([broken]), secret.data);
+      assert.deepEqual([books.name, leaks], ['LoadError', []]);
+    }
+  }
+});
+
+test('終端に書いてある目次の位置と長さを、つじつまが合うように書き換えても、認証情報に触れるのは 4 バイトまで', async () => {
+  const raw = Buffer.from(await makeZip([one, secret]).arrayBuffer());
+  const at = raw.indexOf(secret.data);
+  raw.writeUInt32LE(endOf(raw) - at, endOf(raw) + 12);
+  raw.writeUInt32LE(at, endOf(raw) + 16);
+  const { books, leaks } = await watch(new Blob([raw]), secret.data);
+  assert.deepEqual([books.name, leaks], ['LoadError', [[at, at + 4]]]);
+});
+
+test('ZIP の目次の 1 ビットが壊れても、本や評価が黙って減らない', async () => {
+  const csv = (name, rows) => ({ name: `${name}.csv`, data: `ASIN,${rows}` });
+  const files = [one, csv('CustomerGenres', 'Genre\nA1,ミステリー'), csv('CustomerTags', 'Tag Name\nA1,3 Star'), csv('CustomerAuthorNameRelationship', 'Author Name\nA1,白川透子'), secret];
+  for (const zip64 of [false, true]) {
+    const raw = Buffer.from(await makeZip(files, { zip64 }).arrayBuffer());
+    const whole = await loadFiles([file('Kindle.zip', raw)]);
+    assert.deepEqual([whole[0].genre, whole[0].star, whole[0].authors], ['ミステリー', 3, ['白川透子']]);
+    // 7 ビットおきなら、どのバイトも 1 度は壊れる
+    for (let i = recordOf(raw, one.name) * 8; i < raw.length * 8; i += 7) {
+      raw[i >> 3] ^= 1 << (i & 7);
+      const books = await loadFiles([file('Kindle.zip', raw)]).catch((error) => error);
+      if (!(books instanceof LoadError)) assert.deepEqual(books, whole, `${zip64} ${i}`);
+      raw[i >> 3] ^= 1 << (i & 7);
+    }
+  }
+});
+
+test('付け直した評価は、有効期間を時分秒まで比べて選ぶ', async () => {
+  const starOf = async (...rows) => {
+    const csv = `ASIN,Tag Name,Validity Start,Validity End\n${rows.map((row) => `A1,${row}`).join('\n')}`;
+    return (await loadFiles([zipFile([one, { name: 'CustomerTags.csv', data: csv }])]))[0].star;
+  };
+  for (const [early, late] of [
+    ['2024-05-01T10:15:00Z', '2024-05-01T10:45:00Z'],
+    ['2024-05-01T10:15:00Z', '2024-05-01T10:15:01Z'],
+    ['2024-05-01T10:15:00.100Z', '2024-05-01T10:15:00.200Z'],
+    ['2024-05-01T10:15:00Z', '2024-05-01T19:45:00+09:00'],
+  ]) {
+    const ends = [`5 Star,2024-01-01T00:00:00Z,${early}`, `2 Star,2024-01-01T00:00:00Z,${late}`];
+    const starts = [`5 Star,${early},`, `2 Star,${late},`];
+    for (const rows of [ends, starts, ends.toReversed(), starts.toReversed()]) assert.equal(await starOf(...rows), 2, rows.join(' / '));
+  }
+  // 日付だけの行は、その日の 0 時から
+  assert.equal(await starOf('5 Star,2024-05-01,', '2 Star,2024-05-01T00:00:01Z,'), 2);
+});
 
 test('許可リストは 5 種類だけ', async () => {
   for (const { name } of kindleFiles()) {
@@ -123,6 +278,9 @@ test('ZIP64・データ記述子・コメント・無圧縮・フォルダ', asy
     assert.equal(await text(entries[1]), 'plain');
   }
   assert.deepEqual(await openZip(makeZip([])), []);
+  // Windows の Compress-Archive で更新すると、空のファイルに圧縮後の 2 バイトが残る
+  const empty = { name: 'Kindle/CustomerGenres.csv', data: '', store: true, packed: Buffer.from([3, 0]) };
+  assert.equal((await loadFiles([file('Kindle.zip', makeZip([...kindleFiles(), empty]))])).length, 10);
 });
 
 test('読めない ZIP は分かるエラーになる', async () => {
@@ -168,6 +326,11 @@ test('分割された ZIP と展開済みフォルダをまとめて読む', asy
   await assert.rejects(loadFiles(loose.filter((f) => /Genres/.test(f.name))), hasMessage(/Digital\.Content\.Ownership/));
   // 片方だけ壊れているときに、半分の集計を黙って見せない
   await assert.rejects(loadFiles([zipFile(files), file('Kindle-2.zip', 'PK\x03\x04 途中で切れた')]), hasMessage(/ZIP/));
+  // 自分で分割した ZIP の片割れ。一覧の CSV とみなして全体を開かない
+  for (const [name, head] of [['Kindle.z01', 'PK\x07\x08'], ['Kindle.z02', ''], ['Kindle.zip.002', ''], ['Kindle', 'PK\x07\x08']]) {
+    const part = spy(new Blob([head, secret.data]), name);
+    await assert.rejects(loadFiles([part]), hasMessage(/ZIP ファイルとして/));
+  }
 });
 
 test('展開済みフォルダに ZIP や別のファイルが混ざっても、許可した分だけを全部読む', async () => {
@@ -177,7 +340,9 @@ test('展開済みフォルダに ZIP や別のファイルが混ざっても、
   assert.equal(whole.length, 10);
   assert.deepEqual(await loadFiles([...loose.slice(0, 8), zipFile(files.slice(8))]), whole);
   assert.deepEqual(await loadFiles([zipFile(files), loose.find((f) => /AuthorName/.test(f.name))]), whole);
-  await assert.rejects(loadFiles([...loose.slice(0, 8), file('Kindle-2.zip', 'PK\x03\x04 途中で切れた')]), hasMessage(/ZIP/));
+  for (const name of ['Kindle-2.zip', 'Kindle-2.zip.001', 'Kindle-2.z01']) {
+    await assert.rejects(loadFiles([...loose.slice(0, 8), file(name, 'PK\x03\x04 途中で切れた')]), hasMessage(/ZIP/), name);
+  }
   const stranger = file('paper.csv', '書名\n紙の本');
   stranger.arrayBuffer = stranger.slice = () => assert.fail('開いた');
   assert.deepEqual(await loadFiles([...loose, stranger]), whole);
@@ -283,6 +448,11 @@ test('読めない一覧があれば、残りの冊数だけを全部のよう�
   await assert.rejects(loadFiles([good, bad]), hasMessage(/^b\.json：.*壊れて.*このファイルを外せば/));
   await assert.rejects(loadFiles([bad, bad]), hasMessage(/^b\.json：.*入れてください。$/));
   await assert.rejects(loadFiles([bad]), hasMessage(/^JSON/));
+  // 見出しはあっても、書名が 1 つも無い
+  for (const empty of [file('d.csv', '書名,著者\n,乙川'), file('d.json', '{"books":[{"title":""}]}')]) {
+    await assert.rejects(loadFiles([good, empty]), hasMessage(/^d\..*本の記録が見つかりません.*このファイルを外せば/));
+    await assert.rejects(loadFiles([empty]), hasMessage(/^本の記録が.*入れてください。$/));
+  }
   const fail = () => Promise.reject(new Error('NotReadableError'));
   const locked = Object.assign(file('c.csv', '書名\n港'), { arrayBuffer: fail, slice: () => ({ text: fail }) });
   await assert.rejects(loadFiles([good, locked]), hasMessage(/^c\.csv：ファイルを読み取れません/));

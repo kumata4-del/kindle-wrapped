@@ -5,7 +5,7 @@ import './style.css';
 import { filesFromDrop, loadFiles, LoadError } from './core/load.js';
 import { analyze } from './core/stats.js';
 import { html } from './dom.js';
-import { drawCover, loadFonts, raysOf } from './poster.js';
+import { drawCover, loadFonts } from './poster.js';
 import { SAMPLES } from './samples/index.js';
 import { openStory } from './story/story.js';
 import { THEMES } from './themes.js';
@@ -50,12 +50,12 @@ async function read(picked) {
 
 const covers = SAMPLES.map((s, i) => {
   const li = document.createElement('li');
-  li.innerHTML = html`<button type="button"><canvas width="480" height="720" aria-hidden="true"></canvas><span>${s.name.map((l) => html`<span class="nb">${l}</span>`)}</span></button>`.toString();
-  li.firstElementChild.addEventListener('click', () => start(s.load()));
+  li.innerHTML = html`<button type="button"><canvas aria-hidden="true"></canvas><span>${s.name.map((l) => html`<span class="nb">${l}</span>`)}</span></button>`.toString();
+  li.firstElementChild.addEventListener('click', () => { theme = Object.keys(THEMES)[i]; start(s.load()); }); // 表紙と同じ配色で開く
   $('samples').append(li);
-  return () => drawCover(li.querySelector('canvas').getContext('2d'), 480, 720, {
-    name: s.name, rays: raysOf(analyze(s.load())), tone: THEMES.sumi[['ink', 'accent', 'alt'][i]], band: [`${s.books.toLocaleString()}冊 ${s.years}年分`],
-  });
+  // 背に刷る名前は、この大きさでは読めない。そのために書体を何十も読み込ませない
+  const stats = { ...analyze(s.load()), genres: null, authors: null };
+  return () => drawCover(li.querySelector('canvas'), { stats, persona: s, theme: Object.values(THEMES)[i] });
 });
 loadFonts(SAMPLES.map((s) => s.name)).then(() => covers.forEach((paint) => paint()));
 

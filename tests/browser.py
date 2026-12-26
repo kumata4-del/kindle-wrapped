@@ -264,10 +264,27 @@ def main():
                 check(f'{name}-{i + 1}{label()}', shot)
             return seen
 
+        def save_cards(name):
+            """読書史カードを 2 種とも保存し、大きさを確かめる"""
+            for fmt, size in (('tall', (1080, 1920)), ('wide', (1200, 675))):
+                page.click(f'[data-format={fmt}]')
+                until('w => document.querySelector(".poster").naturalWidth === w', size[0])
+                with page.expect_download() as d:
+                    page.click('[data-save]')
+                data = pathlib.Path(d.value.path()).read_bytes()
+                got = (int.from_bytes(data[16:20], 'big'), int.from_bytes(data[20:24], 'big'))
+                if got != size or data[:4] != b'\x89PNG':
+                    failures.append(f'{name}: PNG の大きさが違う {got}')
+                if args.shots:
+                    (args.shots / f'png-{name}-{fmt}.png').write_bytes(data)
+                check(f'{name}-share-{fmt}')
+
         page.goto(f'{origin}/kindle-wrapped/')
         until('() => document.fonts.status === "loaded"')
         page.wait_for_timeout(400)
         check('home')
+        if width > height and page.evaluate('() => { const r = document.createRange(); r.selectNodeContents(document.querySelector(".hero h1")); return r.getClientRects().length; }') != 1:
+            failures.append('横長の画面で、題名が 1 行に収まっていない')
         if args.shots and page.evaluate('document.documentElement.scrollHeight > innerHeight + 4'):
             page.screenshot(path=args.shots / f'{args.view}-home-full.png', full_page=True)
 
@@ -291,19 +308,7 @@ def main():
             seen = tour(sample)
             if len(seen) != 8:
                 failures.append(f'{sample}: スライドが {len(seen)} 枚しかない {seen}')
-            # 画像 2 種の保存と紹介文
-            for fmt, size in (('tall', (1080, 1920)), ('wide', (1200, 675))):
-                page.click(f'[data-format={fmt}]')
-                until('w => document.querySelector(".poster").naturalWidth === w', size[0])
-                with page.expect_download() as d:
-                    page.click('[data-save]')
-                data = pathlib.Path(d.value.path()).read_bytes()
-                got = (int.from_bytes(data[16:20], 'big'), int.from_bytes(data[20:24], 'big'))
-                if got != size or data[:4] != b'\x89PNG':
-                    failures.append(f'{sample}: PNG の大きさが違う {got}')
-                if args.shots:
-                    (args.shots / f'png-{sample}-{d.value.suggested_filename}').write_bytes(data)
-                check(f'{sample}-share-{fmt}')
+            save_cards(sample)
             page.click('[data-copy]')
             until('() => document.querySelector(".told").textContent.includes("コピーしました")')
             if '#KindleWrapped' not in page.evaluate('navigator.clipboard.readText()'):
@@ -335,7 +340,7 @@ def main():
                 until('() => document.querySelector("[data-save]")?.disabled === false')
                 box = page.locator('.poster').bounding_box()
                 if touch and box['x'] < width * 0.2:
-                    # まとめ画像の上でも、左のタップで戻れる
+                    # 読書史カードの上でも、左のタップで戻れる
                     page.wait_for_timeout(650)
                     page.touchscreen.tap(width * 0.25, box['y'] + box['height'] / 2)
                     until('() => document.querySelector(".slide:last-child").classList.contains("s-title")')
@@ -375,6 +380,7 @@ def main():
             page.wait_for_timeout(300)
             page.evaluate('() => { window.seenHtml = ""; new MutationObserver(() => { window.seenHtml += document.getElementById("story").innerHTML; }).observe(document.getElementById("story"), { childList: true, subtree: true }); }')
             tour('masked')
+            save_cards('masked')
             page.click('[data-copy]')
             until('() => document.querySelector(".told").textContent.includes("コピーしました")')
             seen_html = page.evaluate('window.seenHtml') + page.evaluate('navigator.clipboard.readText()')
@@ -419,12 +425,17 @@ def main():
             until('() => document.querySelector(".poster")?.naturalWidth > 0', on=lone)
             lone.context.close()
 
-            # 読めないファイル
-            page.set_input_files('#file', {'name': 'memo.zip', 'mimeType': 'application/zip', 'buffer': b'not a zip'})
-            page.wait_for_selector('.drop-state.error')
-            if page.evaluate('() => { const r = document.querySelector(".drop-state").getBoundingClientRect(); return r.top < 0 || r.bottom > innerHeight; }'):
-                failures.append('読めなかった知らせが画面の外にある')
-            check('error')
+            # 読めないファイル。形は正しくても、CRC の合わない ZIP は途中まで読めた分で進めずに止める
+            damaged = bytearray(kindle_zip())
+            damaged[damaged.index(b'PK\x01\x02') + 16] ^= 1
+            for name, data in (('memo.zip', b'not a zip'), ('Kindle.zip', bytes(damaged))):
+                page.set_input_files('#file', {'name': name, 'mimeType': 'application/zip', 'buffer': data})
+                page.wait_for_selector('.drop-state.error')
+                if 'ZIP ファイルとして読み取れませんでした' not in page.inner_text('.drop-state'):
+                    failures.append(f'{name}: 壊れていると伝えていない')
+                if page.evaluate('() => { const r = document.querySelector(".drop-state").getBoundingClientRect(); return r.top < 0 || r.bottom > innerHeight; }'):
+                    failures.append(f'{name}: 読めなかった知らせが画面の外にある')
+                check(f'error-{name}')
 
         if args.only in (None, 'odd'):
             for name, books, expected in odd_libraries():
@@ -432,13 +443,7 @@ def main():
                 seen = [x.removeprefix('s-') for x in tour(name)]
                 if seen != expected:
                     failures.append(f'{name}: スライドが違う {seen}')
-                for fmt in ('tall', 'wide'):
-                    page.click(f'[data-format={fmt}]')
-                    until('w => document.querySelector(".poster").naturalWidth === w', {'tall': 1080, 'wide': 1200}[fmt])
-                    if args.shots:
-                        with page.expect_download() as d:
-                            page.click('[data-save]')
-                        d.value.save_as(args.shots / f'png-{name}-{fmt}.png')
+                save_cards(name)
                 page.click('[data-act=close]')
         browser.close()
     server.shutdown()
